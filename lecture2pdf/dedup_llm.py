@@ -1,0 +1,279 @@
+"""Финальная дедупликация слайдов мультимодальной моделью.
+
+Пиксельные метрики видят кадр целиком и не знают, что врезка с камерой —
+не контент. Маска постоянно меняющихся областей снимает основную часть
+проблемы, но остаётся хвост: лектор переставил окно, всплыла нотификация,
+видеокодек размазал кадр на переходе.
+
+Модели показывают сразу несколько кадров подряд, собранных в пронумерованную
+сетку, и просят её самой разбить их на группы и назвать в каждой группе самый
+полный кадр. Это ближе к тому, как задачу решает человек: «одно и то же или
+разное» на паре кадров с постепенно появляющимися пунктами — вопрос без
+хорошего ответа, а «вот четыре кадра, оставь лучший» — вопрос осмысленный.
+Заодно вызовов выходит втрое меньше, чем пар.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from pathlib import Path
+
+from .config import Settings
+from .llm import LLMClient
+from .models import Slide
+from .prompting import Prompts, prompt_version
+from .utils import Progress, ensure_dir, read_json, text_key, write_json
+
+log = logging.getLogger("lecture2pdf.dedup")
+
+
+def compose_sheet(
+    images: list[Path], out: Path, cell_width: int = 1100, cols: int = 2
+) -> Path:
+    """Собирает кадры в пронумерованную сетку — одной картинкой.
+
+    Несколько картинок одним сообщением модель не различает: на просьбу описать
+    каждую она описывает первую. Поэтому «цепочку» тоже склеиваем в одно
+    изображение, а порядок задаём крупными номерами на плашках — по ним модель
+    и отвечает.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    from .render.fonts import sans_bold_file
+
+    cols = max(1, min(cols, len(images)))
+    gap = 14
+    badge = max(28, cell_width // 14)
+    font_file = sans_bold_file()
+    font = ImageFont.truetype(str(font_file), badge) if font_file else ImageFont.load_default()
+
+    cells: list[Image.Image] = []
+    for path in images:
+        with Image.open(path) as img:
+            cell = img.convert("RGB")
+            if cell.width != cell_width:
+                height = max(1, round(cell.height * cell_width / cell.width))
+                cell = cell.resize((cell_width, height), Image.LANCZOS)
+            else:
+                cell = cell.copy()
+        cells.append(cell)
+
+    rows = [cells[i : i + cols] for i in range(0, len(cells), cols)]
+    row_heights = [max(c.height for c in row) for row in rows]
+    width = cols * cell_width + (cols + 1) * gap
+    height = sum(row_heights) + (len(rows) + 1) * gap
+
+    # красный фон: границы кадров видны даже там, где сам слайд белый
+    canvas = Image.new("RGB", (width, height), (200, 30, 30))
+    draw = ImageDraw.Draw(canvas)
+    number = 0
+    y = gap
+    for row, row_height in zip(rows, row_heights):
+        x = gap
+        for cell in row:
+            number += 1
+            canvas.paste(cell, (x, y))
+            label = str(number)
+            box = draw.textbbox((0, 0), label, font=font)
+            pad = badge // 3
+            draw.rectangle(
+                (x, y, x + (box[2] - box[0]) + 2 * pad, y + (box[3] - box[1]) + 2 * pad),
+                fill=(200, 30, 30),
+            )
+            draw.text((x + pad - box[0], y + pad - box[1]), label, font=font, fill=(255, 255, 255))
+            x += cell_width + gap
+        y += row_height + gap
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out, format="JPEG", quality=85, optimize=True)
+    return out
+
+
+def parse_groups(answer: str, count: int) -> list[tuple[list[int], int]]:
+    """Разбор ответа модели в список групп «(номера, самый полный)».
+
+    Модель отвечает JSON, но не всегда чистым: то в ```json```, то с болтовнёй
+    вокруг. Разбираем терпимо, а всё, что не разобралось или вышло за границы,
+    считаем отдельными кадрами — потерять слайд хуже, чем не склеить дубль.
+    """
+    text = (answer or "").strip()
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    groups: list[tuple[list[int], int]] = []
+    seen: set[int] = set()
+    if match:
+        try:
+            data = json.loads(match.group(0))
+        except ValueError:
+            data = {}
+        for raw in data.get("groups") or []:
+            if isinstance(raw, list):  # {"groups": [[1, 2], [3]]}
+                members, keep = raw, None
+            elif isinstance(raw, dict):
+                members, keep = raw.get("same") or raw.get("frames") or [], raw.get("keep")
+            else:
+                continue
+            numbers = sorted(
+                {n for n in members if isinstance(n, int) and 1 <= n <= count and n not in seen}
+            )
+            if not numbers:
+                continue
+            seen.update(numbers)
+            groups.append((numbers, keep if keep in numbers else numbers[-1]))
+
+    for number in range(1, count + 1):
+        if number not in seen:
+            groups.append(([number], number))
+    return sorted(groups, key=lambda g: g[0][0])
+
+
+def chain_windows(slides: list[Slide], window: int) -> list[list[Slide]]:
+    """Окна по `window` кадров с перекрытием в один.
+
+    Общий кадр на стыке нужен, чтобы группа, начавшаяся в конце одного окна,
+    срослась с её продолжением в начале следующего: объединение идёт по номерам
+    слайдов, и один общий номер связывает два окна.
+    """
+    window = max(2, window)
+    step = window - 1
+    out: list[list[Slide]] = []
+    for start in range(0, len(slides), step):
+        chunk = slides[start : start + window]
+        if len(chunk) < 2 and out:
+            break  # хвост из одного кадра уже был в предыдущем окне
+        out.append(chunk)
+    return out
+
+
+def merge_slides(
+    slides: list[Slide],
+    same: set[tuple[int, int]],
+    preferred: set[int] | None = None,
+    occluded: set[int] | None = None,
+) -> list[Slide]:
+    """Схлопывает цепочки «тот же слайд» в один, объединяя интервалы показа.
+
+    `preferred` — кадры, которые модель назвала самыми полными. `occluded` —
+    те, с которых чистка не смогла убрать лектора: на замере по белой доске
+    модель дважды выбрала «самым полным» кадр, где человек стоит перед
+    написанным, хотя в той же группе были кадры чище. Поэтому закрытый кадр
+    берётся представителем только если в группе нет ни одного открытого.
+    """
+    preferred = preferred or set()
+    occluded = occluded or set()
+    by_index = {s.index: s for s in slides}
+    parent = {s.index: s.index for s in slides}
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a, b in same:
+        if a in parent and b in parent:
+            parent[find(b)] = find(a)
+
+    groups: dict[int, list[Slide]] = {}
+    for slide in slides:
+        groups.setdefault(find(slide.index), []).append(slide)
+
+    merged: list[Slide] = []
+    for slide in slides:
+        if find(slide.index) != slide.index:
+            continue
+        members = groups[slide.index]
+        slide.occurrences = sorted({o for member in members for o in member.occurrences})
+
+        # Самый полный кадр группы. Подсказку модели предпочитаем длине OCR: на
+        # доске текста больше распознаётся там, где кадр грязнее. Если модель
+        # назвала несколько (окна перекрываются), берём поздний — при
+        # постепенном появлении он содержит всё, что было в раннем.
+        open_frames = [m for m in members if m.index not in occluded] or members
+        chosen = [m for m in open_frames if m.index in preferred]
+        best = chosen[-1] if chosen else max(open_frames, key=lambda m: len(m.ocr_text))
+        slide.ocr_text, slide.image = best.ocr_text, best.image
+        merged.append(slide)
+        # картинки не удаляем: на них ссылается кэш слайдов, а места они
+        # занимают немного
+
+    for position, slide in enumerate(merged, 1):
+        slide.index = position
+    return merged
+
+
+def deduplicate_with_llm(
+    slides: list[Slide],
+    client: LLMClient,
+    cfg: Settings,
+    cache_dir: Path,
+    progress: Progress | None = None,
+    occluded: set[int] | None = None,
+) -> list[Slide]:
+    """Окно кадров за раз: модель сама делит их на группы и выбирает лучший."""
+    if len(slides) < 2:
+        return slides
+    ensure_dir(cache_dir)
+    prompts = Prompts(cfg.doc_language)
+    windows = chain_windows(slides, cfg.llm_dedup_window)
+
+    same: set[tuple[int, int]] = set()
+    preferred: set[int] = set()
+
+    for step, batch in enumerate(windows, 1):
+        if progress:
+            progress(step / max(1, len(windows)), f"сверка слайдов, окно {step}/{len(windows)}")
+
+        key = text_key(prompt_version(), cfg.llm_key(), *(s.phash for s in batch))
+        cache_path = cache_dir / f"chain_{key}.json"
+        cached = read_json(cache_path)
+        if cached is not None:
+            groups = [(g["same"], g["keep"]) for g in cached["groups"]]
+        else:
+            sheet = compose_sheet(
+                [Path(s.image) for s in batch],
+                cache_dir / f"chain_{key}.jpg",
+                cfg.vision_max_width,
+                cfg.llm_dedup_cols,
+            )
+            system = prompts.render(
+                "slide_chain",
+                count=len(batch),
+                numbers=", ".join(str(i) for i in range(1, len(batch) + 1)),
+            )
+            question = (
+                f"Разбей {len(batch)} кадров с картинки на группы и верни JSON."
+                if cfg.doc_language != "en"
+                else f"Group the {len(batch)} frames in the image and return JSON."
+            )
+            try:
+                answer = client.chat(
+                    [{"role": "system", "content": system},
+                     {"role": "user", "content": question}],
+                    images=[sheet],
+                    max_tokens=400,
+                )
+            except Exception as exc:  # noqa: BLE001 — дедупликация не повод падать
+                log.warning("модель не ответила про окно %d: %s", step, exc)
+                sheet.unlink(missing_ok=True)
+                continue
+            groups = parse_groups(answer, len(batch))
+            write_json(
+                cache_path,
+                {"groups": [{"same": m, "keep": k} for m, k in groups], "answer": answer[:400]},
+            )
+            sheet.unlink(missing_ok=True)
+
+        for members, keep in groups:
+            first = batch[members[0] - 1].index
+            for number in members[1:]:
+                same.add((first, batch[number - 1].index))
+            if len(members) > 1:
+                preferred.add(batch[keep - 1].index)
+
+    merged = merge_slides(slides, same, preferred, occluded)
+    log.info("цепочкой: %d слайдов (было %d), окон %d", len(merged), len(slides), len(windows))
+    if progress:
+        progress(1.0, f"осталось уникальных слайдов: {len(merged)}")
+    return merged

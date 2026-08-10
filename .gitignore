@@ -1,0 +1,8 @@
+.DS_Store
+
+data/**
+
+__pycache__/**
+lecture2pdf/__pycache__/**
+*/render/**
+*/__pycache__/**

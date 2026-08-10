@@ -1,0 +1,30 @@
+The image is a frame from a recorded lecture.
+
+Find two things in it.
+
+1. `board` - a single rectangle containing **all of the material**: the
+   whiteboard, the projected slide, the code window. Everything else - wall,
+   windows, ceiling, desk, rows of tables, the edge of the projector - must stay
+   outside it.
+
+   If the material comes in **several pieces** (say a whiteboard on the left and
+   a projected slide on the right), the rectangle must cover all of them at
+   once, gap included. Picking one piece and dropping the other is not allowed:
+   a lost half is lost lecture material.
+
+   Include the board in full, together with the empty margins around its
+   content: cutting off anything written is not acceptable.
+
+2. `person` - the rectangle around the lecturer, if they cover part of the
+   material. Return `null` when there is no person in the frame, or when they
+   stand aside and hide nothing.
+
+Coordinates are integers from 0 to 1000, as a fraction of frame width and
+height: `[x1, y1, x2, y2]` with `x1 < x2` and `y1 < y2`, origin at the top-left
+corner.
+
+Answer with JSON only, no explanation and no markdown:
+
+{"board": [40, 60, 980, 900], "person": [300, 400, 520, 900]}
+
+Write nothing else.

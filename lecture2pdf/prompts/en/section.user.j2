@@ -1,0 +1,20 @@
+Fragment {{ index }} of {{ total }}. Lecture timecode: {{ start }} - {{ end }}.
+{% if slide_kind == 'vision' %}
+The slide from the screen is attached - use it as the primary source of formulas and definitions.
+{% elif slide_kind == 'ocr' %}
+The slide is provided as OCR text only, without the image.
+{% else %}
+There is no slide for this fragment - rely on the speech alone.
+{% endif %}
+{% if ocr_text %}
+
+Slide text (auto-recognised, may contain errors):
+---
+{{ ocr_text }}
+---
+{% endif %}
+
+Speech transcript:
+---
+{{ transcript or '(no speech in this fragment)' }}
+---
