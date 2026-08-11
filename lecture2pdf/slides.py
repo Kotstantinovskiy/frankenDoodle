@@ -517,6 +517,11 @@ def crop_borders(image: Path, tolerance: int = 12, min_keep: float = 0.35) -> bo
 def looks_like_slide(image: Path, ocr_text: str, cfg: Settings) -> bool:
     if not cfg.drop_textless_slides:
         return True
+    # If OCR is unavailable, an empty string says nothing about whether the
+    # frame contains text.  Keep the frame for the multimodal LLM instead of
+    # discarding it based only on background uniformity.
+    if ocr_mod.backend_name() == "none":
+        return True
     if len(ocr_text.strip()) >= cfg.min_slide_chars:
         return True
     # диаграмма без подписей — всё ещё слайд, если фон однородный

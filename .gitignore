@@ -1,7 +1,10 @@
 .DS_Store
 
 data/**
+runs/**
+pdf_results/**
 
 __pycache__/**
 lecture2pdf/__pycache__/**
 */__pycache__/**
+**/__pycache__/**

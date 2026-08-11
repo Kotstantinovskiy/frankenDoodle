@@ -8,11 +8,27 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 log = logging.getLogger("lecture2pdf")
+
+
+def ensure_lzma() -> None:
+    """Provide ``lzma`` on minimal Linux Python builds without ``_lzma``.
+
+    Both Parakeet's audio stack and Gemma 4's torchvision processor import
+    modules that unconditionally import ``lzma``.  The binary-compatible
+    backport is already a Linux dependency of the project.
+    """
+    try:
+        import lzma  # noqa: F401
+    except ModuleNotFoundError:
+        import backports.lzma as lzma
+
+        sys.modules["lzma"] = lzma
 
 
 # --------------------------------------------------------------------------- #

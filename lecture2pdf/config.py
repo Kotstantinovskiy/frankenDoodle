@@ -5,14 +5,21 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_OLLAMA_MODEL = "qwen3.6:35b-a3b"
 DEFAULT_MLX_MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit"
+DEFAULT_HF_MODEL = "Qwen/Qwen3.6-35B-A3B"
 DEFAULT_WHISPER_MLX = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_PARAKEET = "mlx-community/parakeet-tdt-0.6b-v3"
 DEFAULT_PARAKEET_HF = "nvidia/parakeet-tdt-0.6b-v3"  # те же веса для transformers
+
+
+def default_whisper_backend() -> str:
+    """Whisper implementation appropriate for the current platform."""
+    return "mlx" if sys.platform == "darwin" else "faster-whisper"
 
 
 @dataclass
@@ -36,7 +43,7 @@ class Settings:
     # ---------- ASR ----------
     # parakeet вдвое быстрее whisper и лучше держит пунктуацию на длинных
     # кусках, но знает только 25 европейских языков и не принимает подсказку
-    asr_backend: str = "parakeet"  # parakeet | mlx | faster-whisper
+    asr_backend: str = "parakeet"  # public families: parakeet | whisper
     parakeet_model: str = DEFAULT_PARAKEET
     asr_device: str = "auto"  # auto | cpu | cuda:0 | cuda:1 …
     whisper_model: str = DEFAULT_WHISPER_MLX
@@ -164,7 +171,7 @@ class Settings:
             and self.language
             and self.language not in languages.PARAKEET_CODES
         ):
-            return "mlx"
+            return default_whisper_backend()
         return self.asr_backend
 
     @property

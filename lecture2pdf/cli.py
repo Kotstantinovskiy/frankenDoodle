@@ -13,15 +13,16 @@ import time
 from pathlib import Path
 
 from . import languages, prompting
-from .config import Settings
+from .config import Settings, default_whisper_backend
 from .pipeline import STAGES, run_pipeline
+from .support import require_supported_llm, support_lines
 from .utils import fmt_duration
 
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lecture2pdf",
-        description="Конспект видеолекции в PDF локально (Whisper + Qwen3.6-35B-A3B)",
+        description="Конспект видеолекции локально (Gemma 4/Qwen 3.6 + Whisper/Parakeet)",
     )
     p.add_argument("video", type=Path, nargs="?", help="путь к видеофайлу")
     p.add_argument("--out", type=Path, default=None, help="куда положить результат")
@@ -30,9 +31,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--fp16", action="store_true", help="cuda: грузить веса в bf16, а не в 4 бита")
     p.add_argument(
         "--asr",
-        choices=["parakeet", "mlx", "faster-whisper"],
+        choices=["parakeet", "whisper"],
         default="parakeet",
-        help="чем распознавать речь (parakeet быстрее, mlx = whisper — больше языков)",
+        help="поддерживаемый ASR: parakeet или whisper",
     )
     p.add_argument("--whisper", default=None, help="веса whisper")
     p.add_argument(
@@ -55,6 +56,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--languages", action="store_true", help="показать список языков и выйти"
+    )
+    p.add_argument(
+        "--supported-models",
+        action="store_true",
+        help="показать поддерживаемые семейства LLM/ASR и выйти",
     )
     p.add_argument("--detail", choices=["brief", "standard", "detailed"], default="standard")
     p.add_argument(
@@ -112,10 +118,19 @@ def _print_languages() -> None:
     print("  " + codes)
 
 
+def _print_supported_models() -> None:
+    print("Поддерживаемые модели:")
+    for line in support_lines():
+        print(f"  {line}")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.languages:
         _print_languages()
+        return 0
+    if args.supported_models:
+        _print_supported_models()
         return 0
     if args.video is None:
         _parser().error("не указан видеофайл")
@@ -129,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = Settings(
         llm_backend=args.backend,
-        asr_backend=args.asr,
+        asr_backend="parakeet" if args.asr == "parakeet" else default_whisper_backend(),
         language=args.language or None,
         doc_language=args.doc_language,
         detail=args.detail,
@@ -158,7 +173,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             cfg.hf_model = args.model
     if args.whisper:
-        cfg.whisper_model = args.whisper
+        if cfg.asr_backend == "mlx":
+            cfg.whisper_model = args.whisper
+        else:
+            cfg.faster_whisper_model = args.whisper
+
+    try:
+        require_supported_llm(cfg.llm_model_id)
+    except ValueError as exc:
+        _parser().error(str(exc))
 
     titles = dict(STAGES)
     order = [s for s, _ in STAGES]

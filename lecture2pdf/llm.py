@@ -1,6 +1,7 @@
-"""Клиенты к локальной LLM: Ollama (по умолчанию) и MLX.
+"""Клиенты к локальной LLM: Ollama (по умолчанию), MLX и CUDA.
 
-Qwen3.6-35B-A3B мультимодальная, поэтому слайд можно отдавать картинкой —
+Поддерживаемые Gemma 4 и Qwen 3.6 мультимодальны, поэтому слайд можно
+отдавать картинкой —
 это заметно лучше OCR на формулах и графиках. Через Ollama это работает
 из коробки; для MLX нужен mlx-vlm, и если его нет, класс честно откатывается
 на текстовый режим (модель получит только OCR слайда и расшифровку).
@@ -19,6 +20,8 @@ from typing import Callable, Iterable, Protocol
 import httpx
 
 from .config import Settings
+from .support import require_supported_llm
+from .utils import ensure_lzma
 
 log = logging.getLogger("lecture2pdf.llm")
 
@@ -372,9 +375,21 @@ class HFClient:
 
     # ---- загрузка ----
     def _load(self, vision: bool):
+        # torchvision imports stdlib lzma while constructing Gemma4Processor;
+        # minimal CUDA images may only provide the binary-compatible backport.
+        ensure_lzma()
         key = f"{'vlm' if vision else 'lm'}::{self.model_id}::{self.cfg.hf_load_4bit}"
         if key in _HF_CACHE:
             return _HF_CACHE[key]
+
+        # Мультимодальная модель умеет обслуживать и обычные текстовые запросы.
+        # После первого запроса со слайдом не загружаем те же десятки гигабайт
+        # повторно ради аннотации или раздела без картинок.
+        if not vision:
+            vision_key = f"vlm::{self.model_id}::{self.cfg.hf_load_4bit}"
+            if vision_key in _HF_CACHE:
+                _HF_CACHE[key] = _HF_CACHE[vision_key]
+                return _HF_CACHE[key]
 
         import torch
         from transformers import AutoProcessor, AutoTokenizer
@@ -484,6 +499,10 @@ class HFClient:
 
 # --------------------------------------------------------------------------- #
 def make_client(cfg: Settings) -> LLMClient:
+    try:
+        require_supported_llm(cfg.llm_model_id)
+    except ValueError as exc:
+        raise LLMError(str(exc)) from exc
     if cfg.llm_backend == "mlx":
         return MLXClient(cfg)
     if cfg.llm_backend == "cuda":

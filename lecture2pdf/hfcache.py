@@ -15,10 +15,20 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from .support import llm_family
+
 log = logging.getLogger("lecture2pdf.hfcache")
 
 # Веса ASR и прочего, что не является языковой моделью, в списке только мешают
-IGNORED_MARKERS = ("whisper", "wav2vec", "silero", "vad", "embedding", "clip-vit")
+IGNORED_MARKERS = (
+    "whisper",
+    "parakeet",
+    "wav2vec",
+    "silero",
+    "vad",
+    "embedding",
+    "clip-vit",
+)
 
 
 @dataclass
@@ -27,10 +37,15 @@ class CachedModel:
     size_bytes: int
     path: Path
     multimodal: bool
+    family: str | None
 
     @property
     def size_gb(self) -> float:
         return self.size_bytes / 1e9
+
+    @property
+    def supported(self) -> bool:
+        return self.family is not None
 
 
 def _looks_multimodal(files: set[str]) -> bool:
@@ -68,6 +83,7 @@ def list_cached_models() -> list[CachedModel]:
                 size_bytes=repo.size_on_disk,
                 path=repo.repo_path,
                 multimodal=_looks_multimodal(files),
+                family=llm_family(repo.repo_id),
             )
         )
     return sorted(models, key=lambda m: -m.size_bytes)

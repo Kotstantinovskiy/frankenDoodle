@@ -1,7 +1,7 @@
 [project]
 name = "lecture2pdf"
 version = "0.1.0"
-description = "Локальная суммаризация видео-лекций в PDF: Whisper (MLX) + Qwen3.6-35B-A3B + Streamlit"
+description = "Локальная суммаризация видео-лекций: Gemma 4/Qwen 3.6 + Whisper/Parakeet"
 requires-python = ">=3.11"
 dependencies = [
     "streamlit>=1.40",
@@ -15,6 +15,7 @@ dependencies = [
     "parakeet-mlx>=0.5 ; sys_platform == 'darwin'",
     "pyobjc-framework-Vision>=10.3 ; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz>=10.3 ; sys_platform == 'darwin'",
+    "backports-lzma>=0.0.14 ; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +29,7 @@ cuda = [
     "transformers>=4.51",
     "accelerate>=1.0",
     "bitsandbytes>=0.45 ; sys_platform == 'linux' or sys_platform == 'win32'",
+    "torchvision==0.22.1",
 ]
 # Запасной ASR, если mlx-whisper недоступен
 fasterwhisper = ["faster-whisper>=1.0"]
@@ -39,6 +41,9 @@ lecture2pdf = "lecture2pdf.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]
+
+[[tool.uv.index]]
+url = "https://download.pytorch.org/whl/cu128"
 
 [build-system]
 requires = ["hatchling"]

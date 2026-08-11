@@ -14,7 +14,7 @@ import pytest
 
 from lecture2pdf import hfcache
 from lecture2pdf.config import Settings
-from lecture2pdf.llm import HFClient, LLMError, make_client, supports_vision
+from lecture2pdf.llm import HFClient, LLMError, _HF_CACHE, make_client, supports_vision
 
 
 @dataclass
@@ -67,12 +67,14 @@ def test_lists_models_largest_first(monkeypatch):
         monkeypatch,
         [
             repo("small/model", 3_000_000_000, LLM_FILES),
-            repo("Qwen/Qwen3.6-35B-A3B", 70_000_000_000, VLM_FILES),
+            repo("google/gemma-4-31B-it", 70_000_000_000, VLM_FILES),
         ],
     )
     models = hfcache.list_cached_models()
-    assert [m.repo_id for m in models] == ["Qwen/Qwen3.6-35B-A3B", "small/model"]
+    assert [m.repo_id for m in models] == ["google/gemma-4-31B-it", "small/model"]
     assert models[0].size_gb == pytest.approx(70.0)
+    assert models[0].supported is True
+    assert models[1].supported is False
 
 
 def test_multimodal_weights_are_marked(monkeypatch):
@@ -100,7 +102,11 @@ def test_asr_weights_are_not_offered_as_llm(monkeypatch):
     """Whisper лежит в том же кэше, но в списке языковых моделей ему не место."""
     patch_cache(
         monkeypatch,
-        [repo("mlx-community/whisper-large-v3-turbo", 1, LLM_FILES), repo("q/llm", 1, LLM_FILES)],
+        [
+            repo("mlx-community/whisper-large-v3-turbo", 1, LLM_FILES),
+            repo("nvidia/parakeet-tdt-0.6b-v3", 1, VLM_FILES),
+            repo("q/llm", 1, LLM_FILES),
+        ],
     )
     assert [m.repo_id for m in hfcache.list_cached_models()] == ["q/llm"]
 
@@ -115,7 +121,13 @@ def test_broken_cache_gives_empty_list(monkeypatch):
 
 # --------------------------------------------------------------------------- #
 def test_backend_selects_the_right_client():
-    assert type(make_client(Settings(llm_backend="cuda", hf_model="a/b"))) is HFClient
+    cfg = Settings(llm_backend="cuda", hf_model="google/gemma-4-31B-it")
+    assert type(make_client(cfg)) is HFClient
+
+
+def test_other_llm_families_are_rejected():
+    with pytest.raises(LLMError, match="поддерживаются только"):
+        make_client(Settings(llm_backend="cuda", hf_model="some/other-model"))
 
 
 def test_model_id_follows_the_backend():
@@ -145,6 +157,22 @@ def test_images_go_into_the_last_user_message():
     blocks = payload[1]["content"]
     assert [b["type"] for b in blocks] == ["image", "image", "text"]
     assert blocks[-1]["text"] == "вопрос"
+
+
+def test_text_requests_reuse_an_already_loaded_vision_model():
+    cfg = Settings(llm_backend="cuda", hf_model="a/b", hf_load_4bit=True)
+    client = HFClient(cfg)
+    vision_key = "vlm::a/b::True"
+    text_key = "lm::a/b::True"
+    loaded = (object(), object())
+    _HF_CACHE[vision_key] = loaded
+    _HF_CACHE.pop(text_key, None)
+    try:
+        assert client._load(vision=False) is loaded
+        assert _HF_CACHE[text_key] is loaded
+    finally:
+        _HF_CACHE.pop(vision_key, None)
+        _HF_CACHE.pop(text_key, None)
 
 
 def test_vision_support_needs_transformers(monkeypatch):

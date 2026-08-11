@@ -20,8 +20,10 @@ from lecture2pdf.config import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_WHISPER_MLX,
     Settings,
+    default_whisper_backend,
 )
 from lecture2pdf.llm import LLMError, OllamaClient
+from lecture2pdf.support import is_supported_llm, support_lines
 from streamlit.runtime.scriptrunner_utils.exceptions import RerunException, StopException
 from lecture2pdf.pipeline import STAGES, run_pipeline, work_dir_for
 from lecture2pdf.transcribe import parakeet_runtime as asr_runtime
@@ -46,7 +48,7 @@ STAGE_WEIGHTS = {
 }
 STAGE_TITLES = dict(STAGES)
 
-ASR_LABELS = {"parakeet": "Parakeet", "mlx": "Whisper"}
+ASR_LABELS = {"parakeet": "Parakeet", "whisper": "Whisper"}
 # Замеры на реальной лекции, один и тот же кусок на M4 Pro
 ASR_CAPTIONS = {
     "parakeet": (
@@ -54,7 +56,7 @@ ASR_CAPTIONS = {
         "лучше держит пунктуацию на длинных кусках. Знает 25 европейских языков, "
         "включая русский; язык определяет сам, подсказку с терминами не принимает."
     ),
-    "mlx": (
+    "whisper": (
         "OpenAI Whisper large-v3-turbo. Медленнее, зато 99 языков, явное указание "
         "языка и подсказка с терминами. Берите для языков за пределами Европы или "
         "если в лекции много специфического жаргона."
@@ -156,6 +158,7 @@ def sidebar() -> Settings:
     st.sidebar.title("🎓 lecture2pdf")
 
     with st.sidebar.expander("Модель конспекта", expanded=True):
+        st.info("\n".join(support_lines()))
         cfg.llm_backend = st.radio(
             "Ускорение",
             ["ollama", "mlx", "cuda"],
@@ -168,26 +171,35 @@ def sidebar() -> Settings:
 
         if cfg.llm_backend == "ollama":
             cfg.ollama_host = st.text_input("Хост Ollama", cfg.ollama_host)
-            installed = ollama_models(cfg.ollama_host)
+            installed_all = ollama_models(cfg.ollama_host)
+            installed = [model for model in installed_all if is_supported_llm(model)]
+            unsupported = [model for model in installed_all if not is_supported_llm(model)]
             # выбранную модель держим в списке всегда: если Ollama на секунду
             # отвалится, список опустеет и Streamlit упадёт на чужом значении
             chosen = st.session_state.get("ollama_model")
-            options = sorted({DEFAULT_OLLAMA_MODEL, *installed} | ({chosen} if chosen else set()))
+            chosen_supported = {chosen} if chosen and is_supported_llm(chosen) else set()
+            options = sorted({DEFAULT_OLLAMA_MODEL, *installed} | chosen_supported)
             index = options.index(DEFAULT_OLLAMA_MODEL) if DEFAULT_OLLAMA_MODEL in options else 0
             cfg.ollama_model = st.selectbox("Модель", options, index=index, key="ollama_model")
             if not installed:
                 st.warning("Ollama не отвечает. Запустите приложение Ollama.")
             elif cfg.ollama_model not in installed:
                 st.warning(f"Модель не скачана:\n\n`ollama pull {cfg.ollama_model}`")
+            if unsupported:
+                st.caption("Не поддерживаются и скрыты: " + ", ".join(unsupported))
 
         elif cfg.llm_backend == "mlx":
             cfg.mlx_model = st.text_input("Модель MLX", DEFAULT_MLX_MODEL, key="mlx_model")
+            if not is_supported_llm(cfg.mlx_model):
+                st.error("Эта LLM не поддерживается. Выберите Gemma 4 или Qwen 3.6.")
 
         else:
             cached = hfcache.list_cached_models()
-            if cached:
-                options = [m.repo_id for m in cached]
-                sizes = {m.repo_id: m for m in cached}
+            supported = [model for model in cached if model.supported]
+            unsupported = [model for model in cached if not model.supported]
+            if supported:
+                options = [m.repo_id for m in supported]
+                sizes = {m.repo_id: m for m in supported}
                 cfg.hf_model = st.selectbox(
                     "Модель из кэша Hugging Face",
                     options,
@@ -202,8 +214,14 @@ def sidebar() -> Settings:
                     )
             else:
                 st.warning(
-                    "В кэше Hugging Face нет моделей. Скачайте и обновите страницу:\n\n"
+                    "В кэше Hugging Face нет поддерживаемых моделей. "
+                    "Скачайте и обновите страницу:\n\n"
                     "`uv run hf download Qwen/Qwen3.6-35B-A3B`"
+                )
+            if unsupported:
+                st.caption(
+                    "Не поддерживаются и недоступны для выбора: "
+                    + ", ".join(model.repo_id for model in unsupported)
                 )
             cfg.hf_device = device_picker(
                 "Видеокарта",
@@ -221,7 +239,7 @@ def sidebar() -> Settings:
 
         cfg.use_vision = st.checkbox(
             "Показывать модели слайды картинкой", value=True,
-            help="Qwen3.6-35B-A3B мультимодальная: по картинке она читает формулы и графики "
+            help="Gemma 4 и Qwen 3.6 мультимодальны: по картинке они читают формулы и графики "
                  "заметно лучше, чем по OCR.",
         )
         cfg.thinking = st.checkbox(
@@ -259,16 +277,19 @@ def sidebar() -> Settings:
         )
 
     with st.sidebar.expander("Распознавание речи", expanded=False):
-        cfg.asr_backend = st.radio(
+        asr_family = st.radio(
             "Модель",
-            ["parakeet", "mlx"],
+            ["parakeet", "whisper"],
             horizontal=True,
             format_func=ASR_LABELS.get,
-            key="asr_backend",
+            key="asr_family",
         )
-        st.caption(ASR_CAPTIONS[cfg.asr_backend])
+        cfg.asr_backend = (
+            "parakeet" if asr_family == "parakeet" else default_whisper_backend()
+        )
+        st.caption(ASR_CAPTIONS[asr_family])
 
-        if cfg.asr_backend == "mlx":
+        if asr_family == "whisper" and cfg.asr_backend == "mlx":
             cfg.whisper_model = st.selectbox(
                 "Веса Whisper",
                 [
@@ -280,6 +301,14 @@ def sidebar() -> Settings:
                 index=0,
                 help="turbo — лучший компромисс: три часа лекции примерно за 8–15 минут.",
                 key="whisper_model",
+            )
+        elif asr_family == "whisper":
+            cfg.faster_whisper_model = st.selectbox(
+                "Веса Whisper",
+                ["large-v3", "large-v3-turbo", "medium", "small"],
+                index=0,
+                help="На Linux/NVIDIA Whisper запускается через faster-whisper.",
+                key="faster_whisper_model",
             )
 
         if asr_runtime() != "mlx":
@@ -302,7 +331,7 @@ def sidebar() -> Settings:
                  "чем автоопределение, особенно на первых секундах записи.",
             key="speech_language",
         )
-        if cfg.asr_backend == "parakeet":
+        if asr_family == "parakeet":
             if cfg.language and cfg.language not in languages.PARAKEET_CODES:
                 st.warning(
                     f"Parakeet не знает «{languages.native_name(cfg.language)}» — "
@@ -319,7 +348,7 @@ def sidebar() -> Settings:
             placeholder="матанализ, ряд Тейлора, гомоморфизм, Фурье",
             help="Пара строк со специфическими терминами заметно снижает число ошибок "
                  "распознавания. Работает только с Whisper — Parakeet подсказку не принимает.",
-            disabled=cfg.asr_backend == "parakeet",
+            disabled=asr_family == "parakeet",
         )
 
         doc_codes = [lang.code for lang in languages.DOCUMENT_LANGUAGES]
@@ -838,7 +867,7 @@ def main() -> None:
     st.title("Конспект видеолекции в PDF")
     st.caption(
         "Речь распознаётся локальным Parakeet, слайды снимаются с экрана и дедуплицируются, "
-        "конспект пишет Qwen3.6-35B-A3B. Формулы попадают в PDF в LaTeX."
+        "конспект пишет Gemma 4 или Qwen 3.6. Формулы попадают в PDF в LaTeX."
     )
 
     show_library(cfg)

@@ -1,4 +1,4 @@
-"""Расшифровка звука локальным Whisper.
+"""Расшифровка звука локальными Whisper или Parakeet.
 
 Трёхчасовую лекцию режем на куски по ~10 минут по паузам в речи. Это даёт
 три вещи сразу: честный прогресс-бар вместо зависшего окна на 15 минут,
@@ -15,7 +15,8 @@ from pathlib import Path
 
 from .config import Settings
 from .models import Segment, Transcript
-from .utils import Progress, ensure_dir, read_json, run, text_key, write_json
+from .support import require_supported_asr
+from .utils import Progress, ensure_dir, ensure_lzma, read_json, run, text_key, write_json
 
 log = logging.getLogger("lecture2pdf.asr")
 
@@ -144,6 +145,7 @@ def parakeet_repo(name: str) -> str:
 def _parakeet_torch_model(name: str, device: str):
     key = f"torch::{name}::{device}"
     if key not in _PARAKEET_CACHE:
+        ensure_lzma()
         from transformers import AutoModelForTDT, AutoProcessor
 
         log.info("загружаю parakeet %s на %s (transformers)", name, device)
@@ -348,7 +350,11 @@ def transcribe(
         "faster-whisper": _transcribe_faster_whisper,
     }
     name = cfg.effective_asr_backend()
-    backend = backends.get(name, _transcribe_mlx)
+    try:
+        require_supported_asr(name)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    backend = backends[name]
     log.info("расшифровка бэкендом %s (%s)", name, cfg.asr_model_id)
     all_segments: list[Segment] = []
     language: str | None = cfg.language

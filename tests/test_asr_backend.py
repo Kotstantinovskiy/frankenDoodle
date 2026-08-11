@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import pytest
 
 from lecture2pdf import languages, transcribe
-from lecture2pdf.config import DEFAULT_PARAKEET, Settings
+from lecture2pdf.config import DEFAULT_PARAKEET, Settings, default_whisper_backend
 
 
 def test_parakeet_is_the_default():
@@ -24,8 +24,13 @@ def test_european_languages_stay_on_parakeet(language):
 def test_unsupported_languages_fall_back_to_whisper(language):
     """Молча считать японский моделью на 25 европейских языках нельзя."""
     cfg = Settings(language=language)
-    assert cfg.effective_asr_backend() == "mlx"
-    assert cfg.asr_model_id == cfg.whisper_model
+    assert cfg.effective_asr_backend() == default_whisper_backend()
+    expected_model = (
+        cfg.whisper_model
+        if default_whisper_backend() == "mlx"
+        else cfg.faster_whisper_model
+    )
+    assert cfg.asr_model_id == expected_model
 
 
 def test_explicit_whisper_is_not_overridden():
@@ -39,7 +44,7 @@ def test_cache_key_follows_the_real_backend():
     # а вот выбор «parakeet» с японским и явный whisper с японским — одно и то же
     assert (
         Settings(asr_backend="parakeet", language="ja").asr_key()
-        == Settings(asr_backend="mlx", language="ja").asr_key()
+        == Settings(asr_backend=default_whisper_backend(), language="ja").asr_key()
     )
 
 
