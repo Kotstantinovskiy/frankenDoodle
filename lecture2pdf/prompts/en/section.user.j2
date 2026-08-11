@@ -1,17 +1,17 @@
 Fragment {{ index }} of {{ total }}. Lecture timecode: {{ start }} - {{ end }}.
 {% if slide_kind == 'vision' %}
-The slide from the screen is attached - use it as the primary source of formulas and definitions.
+Slide images are attached in the exact order listed below; use them as the primary source of formulas and definitions.
 {% elif slide_kind == 'ocr' %}
-The slide is provided as OCR text only, without the image.
+The slides are provided as OCR text only, without images.
 {% else %}
 There is no slide for this fragment - rely on the speech alone.
 {% endif %}
-{% if ocr_text %}
+{% if slide_refs %}
 
-Slide text (auto-recognised, may contain errors):
----
-{{ ocr_text }}
----
+Slides and IDs to use in markers:
+{% for slide in slide_refs %}
+- image {{ slide.image_number }} -> ID {{ slide.index }}{% if slide.ocr_text %}; OCR: {{ slide.ocr_text }}{% endif %}
+{% endfor %}
 {% endif %}
 
 Speech transcript:

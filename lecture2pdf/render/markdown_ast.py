@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from ..slide_placement import parse_slide_marker
+
 
 # --------------------------------------------------------------------------- #
 # Инлайн
@@ -174,7 +176,13 @@ class Rule:
     pass
 
 
-Block = Heading | Paragraph | ListBlock | CodeBlock | MathBlock | TableBlock | Rule
+@dataclass
+class SlideBlock:
+    index: int
+    caption: str
+
+
+Block = Heading | Paragraph | ListBlock | CodeBlock | MathBlock | TableBlock | Rule | SlideBlock
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 _BULLET = re.compile(r"^(\s*)[-*+•]\s+(.*)$")
@@ -203,6 +211,13 @@ def parse_markdown(text: str) -> list[Block]:
 
         if not stripped:
             flush_para()
+            i += 1
+            continue
+
+        slide = parse_slide_marker(line)
+        if slide:
+            flush_para()
+            blocks.append(SlideBlock(*slide))
             i += 1
             continue
 

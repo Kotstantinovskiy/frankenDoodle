@@ -1,4 +1,4 @@
-"""Расшифровка звука локальными Whisper или Parakeet.
+"""Расшифровка звука локальным Parakeet.
 
 Трёхчасовую лекцию режем на куски по ~10 минут по паузам в речи. Это даёт
 три вещи сразу: честный прогресс-бар вместо зависшего окна на 15 минут,
@@ -12,6 +12,7 @@ import logging
 import re
 import subprocess
 from pathlib import Path
+from types import MethodType
 
 from .config import Settings
 from .models import Segment, Transcript
@@ -108,6 +109,43 @@ def slice_wav(wav: Path, start: float, end: float, out: Path) -> Path:
 _PARAKEET_CACHE: dict[str, object] = {}
 
 
+def _install_fast_parakeet_timestamp_refiner(processor) -> None:
+    """Avoid an expensive tokenizer vocabulary copy for every decoded token.
+
+    Transformers' Parakeet refiner currently reads ``_decoder_type`` inside
+    the token loop.  That property calls ``get_vocab()``, so long chunks can
+    spend minutes on CPU after GPU decoding has already finished.  Keep the
+    exact timestamp semantics while resolving the decoder type once per
+    sequence.
+    """
+
+    if not hasattr(processor, "_refine_timestamps"):
+        return
+
+    tokenizer = getattr(processor, "tokenizer", None)
+    if tokenizer is not None and hasattr(tokenizer, "get_vocab"):
+        # ``_decoder_type`` is also consulted for every emitted token before
+        # refinement. Tokenizers returns a fresh dict on each call, although
+        # the vocabulary is immutable during inference.
+        vocabulary = tokenizer.get_vocab()
+        tokenizer.get_vocab = lambda *args, **kwargs: vocabulary
+
+    def refine(self, char_offsets, frame_rate, supported_punctuation=None):
+        punctuation = supported_punctuation or [
+            "?", "'", "¡", "¿", "-", ":", ",", "%", "/", ".", "!"
+        ]
+        is_tdt = self._decoder_type == "tdt"
+        for i, offset in enumerate(char_offsets):
+            offset["start"] = offset["start"] * frame_rate
+            offset["end"] = offset["end"] * frame_rate
+            if is_tdt and offset["token"] in punctuation and i > 0:
+                offset["start"] = char_offsets[i - 1]["end"]
+                offset["end"] = offset["start"]
+        return char_offsets
+
+    processor._refine_timestamps = MethodType(refine, processor)
+
+
 def parakeet_runtime() -> str | None:
     """Чем считать Parakeet здесь: 'mlx' на Apple Silicon, 'torch' на CUDA/CPU."""
     try:
@@ -150,6 +188,7 @@ def _parakeet_torch_model(name: str, device: str):
 
         log.info("загружаю parakeet %s на %s (transformers)", name, device)
         processor = AutoProcessor.from_pretrained(name)
+        _install_fast_parakeet_timestamp_refiner(processor)
         model = AutoModelForTDT.from_pretrained(name, dtype="auto", device_map=device)
         _PARAKEET_CACHE[key] = (model, processor)
     return _PARAKEET_CACHE[key]
@@ -211,7 +250,6 @@ def _segments_from_timestamps(timestamps, text: str, offset: float = 0.0) -> lis
 def _transcribe_parakeet_torch(wav: Path, cfg: Settings) -> tuple[list[Segment], str | None]:
     model, processor = _parakeet_torch_model(parakeet_repo(cfg.parakeet_model), cfg.asr_device)
     audio, rate = read_wav_16k(wav)
-
     inputs = processor(audio, sampling_rate=rate, return_tensors="pt")
     inputs = inputs.to(model.device, dtype=model.dtype)
     output = model.generate(**inputs, return_dict_in_generate=True)
@@ -222,14 +260,54 @@ def _transcribe_parakeet_torch(wav: Path, cfg: Settings) -> tuple[list[Segment],
         text = text[0] if text else ""
     if stamps and isinstance(stamps[0], list):
         stamps = stamps[0]
-
     segments = _segments_from_timestamps(stamps, text)
     if not segments and str(text).strip():
-        # таймкоды не разобрались — отдаём кусок целиком; привязка к слайдам
-        # станет грубее, но текст не теряется
         log.warning("parakeet: таймкоды не разобраны, кладу кусок одной репликой")
         segments = [Segment(start=0.0, end=len(audio) / rate, text=str(text).strip())]
     return segments, cfg.language
+
+
+def _transcribe_parakeet_torch_batch(
+    wavs: list[Path], cfg: Settings
+) -> list[tuple[list[Segment], str | None]]:
+    """Decode several unchanged audio chunks in one Parakeet forward pass."""
+    if len(wavs) == 1:
+        return [_transcribe_parakeet_torch(wavs[0], cfg)]
+    model, processor = _parakeet_torch_model(parakeet_repo(cfg.parakeet_model), cfg.asr_device)
+    samples = [read_wav_16k(wav) for wav in wavs]
+    rates = {rate for _, rate in samples}
+    if len(rates) != 1:
+        raise RuntimeError(f"Parakeet получил разные sample rate: {sorted(rates)}")
+    rate = rates.pop()
+    audios = [audio for audio, _ in samples]
+
+    inputs = processor(audios, sampling_rate=rate, return_tensors="pt", padding=True)
+    inputs = inputs.to(model.device, dtype=model.dtype)
+    output = model.generate(**inputs, return_dict_in_generate=True)
+    texts, timestamps = processor.decode(
+        output.sequences, durations=output.durations, skip_special_tokens=True
+    )
+    if isinstance(texts, str):
+        texts = [texts]
+    else:
+        texts = list(texts)
+    if len(wavs) == 1 and timestamps and not isinstance(timestamps[0], list):
+        timestamp_groups = [timestamps]
+    else:
+        timestamp_groups = list(timestamps or [])
+
+    results: list[tuple[list[Segment], str | None]] = []
+    for i, audio in enumerate(audios):
+        text = texts[i] if i < len(texts) else ""
+        stamps = timestamp_groups[i] if i < len(timestamp_groups) else []
+        segments = _segments_from_timestamps(stamps, text)
+        if not segments and str(text).strip():
+            # таймкоды не разобрались — отдаём кусок целиком; привязка к слайдам
+            # станет грубее, но текст не теряется
+            log.warning("parakeet: таймкоды не разобраны, кладу кусок одной репликой")
+            segments = [Segment(start=0.0, end=len(audio) / rate, text=str(text).strip())]
+        results.append((segments, cfg.language))
+    return results
 
 
 def _transcribe_parakeet(wav: Path, cfg: Settings) -> tuple[list[Segment], str | None]:
@@ -248,82 +326,8 @@ def _transcribe_parakeet(wav: Path, cfg: Settings) -> tuple[list[Segment], str |
         return _transcribe_parakeet_torch(wav, cfg)
     raise RuntimeError(
         "Parakeet не на чем запустить: нет ни parakeet-mlx (Apple Silicon), "
-        "ни transformers (uv sync --extra cuda). Либо выберите faster-whisper."
+        "ни transformers (uv sync --extra cuda)."
     )
-
-
-def _transcribe_mlx(wav: Path, cfg: Settings) -> tuple[list[Segment], str | None]:
-    try:
-        import mlx_whisper
-    except ImportError as exc:  # pragma: no cover
-        raise RuntimeError(
-            "mlx-whisper не установлен. Поставьте: uv sync (или uv pip install mlx-whisper)"
-        ) from exc
-
-    result = mlx_whisper.transcribe(
-        str(wav),
-        path_or_hf_repo=cfg.whisper_model,
-        language=cfg.language or None,
-        initial_prompt=cfg.asr_prompt or None,
-        condition_on_previous_text=False,  # иначе whisper зацикливается на паузах
-        verbose=None,
-    )
-    segments = [
-        Segment(start=float(s["start"]), end=float(s["end"]), text=str(s["text"]).strip())
-        for s in result.get("segments", [])
-    ]
-    return segments, result.get("language")
-
-
-def _transcribe_faster_whisper(wav: Path, cfg: Settings) -> tuple[list[Segment], str | None]:
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as exc:  # pragma: no cover
-        raise RuntimeError(
-            "faster-whisper не установлен: uv sync --extra fasterwhisper"
-        ) from exc
-
-    model = _fw_model(cfg.faster_whisper_model, cfg.asr_device)
-    segments_iter, info = model.transcribe(
-        str(wav),
-        language=cfg.language or None,
-        initial_prompt=cfg.asr_prompt or None,
-        condition_on_previous_text=False,
-        vad_filter=True,
-    )
-    segments = [
-        Segment(start=float(s.start), end=float(s.end), text=s.text.strip())
-        for s in segments_iter
-    ]
-    return segments, getattr(info, "language", None)
-
-
-_FW_CACHE: dict[str, object] = {}
-
-
-def _fw_model(name: str, device: str = "auto"):
-    """faster-whisper на CUDA идёт в float16, на процессоре — в int8."""
-    from faster_whisper import WhisperModel
-
-    if device == "auto":
-        try:
-            import torch
-
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        except ImportError:
-            device = "cpu"
-
-    key = f"{name}::{device}"
-    if key not in _FW_CACHE:
-        index = 0
-        if device.startswith("cuda:"):
-            device, index = "cuda", int(device.split(":", 1)[1])
-        compute = "float16" if device == "cuda" else "int8"
-        log.info("загружаю faster-whisper %s на %s (%s)", name, device, compute)
-        _FW_CACHE[key] = WhisperModel(
-            name, device=device, device_index=index, compute_type=compute
-        )
-    return _FW_CACHE[key]
 
 
 # --------------------------------------------------------------------------- #
@@ -344,44 +348,55 @@ def transcribe(
     chunks = plan_chunks(duration, silences)
     log.info("расшифровка %d кусками", len(chunks))
 
-    backends = {
-        "parakeet": _transcribe_parakeet,
-        "mlx": _transcribe_mlx,
-        "faster-whisper": _transcribe_faster_whisper,
-    }
-    name = cfg.effective_asr_backend()
+    name = "parakeet"
     try:
         require_supported_asr(name)
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
-    backend = backends[name]
     log.info("расшифровка бэкендом %s (%s)", name, cfg.asr_model_id)
     all_segments: list[Segment] = []
     language: str | None = cfg.language
 
     tmp_dir = ensure_dir(cache_dir / "chunks")
+    resolved: dict[int, list[Segment]] = {}
+    pending: list[tuple[int, float, float, Path, Path]] = []
     for i, (start, end) in enumerate(chunks):
         key = text_key(cfg.asr_key(), i, round(start, 2), round(end, 2))
-        cached = read_json(cache_dir / f"chunk_{i:03d}_{key}.json")
+        cache_path = cache_dir / f"chunk_{i:03d}_{key}.json"
+        cached = read_json(cache_path)
         if cached is not None:
-            segs = [Segment.from_dict(s) for s in cached["segments"]]
+            resolved[i] = [Segment.from_dict(s) for s in cached["segments"]]
             language = cached.get("language") or language
         else:
             piece = slice_wav(wav, start, end, tmp_dir / f"chunk_{i:03d}.wav")
-            segs, lang = backend(piece, cfg)
+            pending.append((i, start, end, piece, cache_path))
+
+    batch_size = max(1, int(cfg.asr_batch_size))
+    use_torch_batch = (
+        batch_size > 1 and parakeet_runtime() == "torch"
+    )
+    for offset in range(0, len(pending), batch_size if use_torch_batch else 1):
+        batch = pending[offset : offset + (batch_size if use_torch_batch else 1)]
+        if use_torch_batch:
+            decoded = _transcribe_parakeet_torch_batch([job[3] for job in batch], cfg)
+        else:
+            decoded = [_transcribe_parakeet(batch[0][3], cfg)]
+        for (i, start, _end, piece, cache_path), (segs, lang) in zip(batch, decoded):
             language = lang or language
-            segs = [
+            shifted = [
                 Segment(start=s.start + start, end=s.end + start, text=s.text)
                 for s in segs
                 if s.text
             ]
+            resolved[i] = shifted
             write_json(
-                cache_dir / f"chunk_{i:03d}_{key}.json",
-                {"language": language, "segments": [s.to_dict() for s in segs]},
+                cache_path,
+                {"language": language, "segments": [s.to_dict() for s in shifted]},
             )
             piece.unlink(missing_ok=True)
 
-        all_segments.extend(segs)
+    for i in range(len(chunks)):
+        all_segments.extend(resolved[i])
         if progress:
             progress(
                 (i + 1) / len(chunks),

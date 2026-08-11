@@ -8,7 +8,6 @@ from PIL import Image
 
 from lecture2pdf import cleanup, media
 from lecture2pdf.config import Settings
-from lecture2pdf.imageedit import blend_mask, make_editor
 from lecture2pdf.models import Slide
 
 BOARD = (245, 245, 240)
@@ -224,33 +223,6 @@ def test_originals_are_copied_before_cleaning(tmp_path: Path):
         assert img.width == 400  # оригинал не тронут
 
 
-# --------------------------------------------------------------------------- #
-# Дорисовка
-# --------------------------------------------------------------------------- #
-def test_editor_is_off_by_default():
-    assert make_editor(Settings()) is None
-    assert make_editor(Settings(inpaint_backend="qwen")) is not None
-
-
-def test_generated_pixels_land_only_inside_the_mask(tmp_path: Path):
-    """Главная гарантия: формулы за пределами маски модель не переписывает."""
-    base = board_image(tmp_path / "base.png")
-    patch = tmp_path / "patch.png"
-    Image.new("RGB", (400, 240), (255, 0, 0)).save(patch)
-    mask = tmp_path / "mask.png"
-    holes = np.zeros((240, 400), dtype=np.uint8)
-    holes[60:200, 160:220] = 255
-    Image.fromarray(holes).save(mask)
-    before = np.asarray(Image.open(base)).copy()
-
-    assert blend_mask(base, patch, mask, feather=0)
-    after = np.asarray(Image.open(base))
-
-    assert (after[60:200, 160:220] == (255, 0, 0)).all()  # внутри маски — новое
-    assert np.array_equal(before[:, :140], after[:, :140])  # снаружи — байт в байт
-    assert np.array_equal(before[:, 240:], after[:, 240:])
-
-
 def test_grab_frame_signature_matches_the_fake():
     """Подмена в тестах должна ломаться, если у настоящей функции сменились аргументы."""
     import inspect
@@ -262,7 +234,6 @@ def test_grab_frame_signature_matches_the_fake():
 def test_cleaning_settings_have_their_own_cache_key():
     plain = Settings()
     assert plain.clean_key() != Settings(clean_slides=True).clean_key()
-    assert plain.clean_key() != Settings(inpaint_backend="qwen").clean_key()
     # чистка не должна сбрасывать расшифровку и конспекты
     assert plain.asr_key() == Settings(clean_slides=True).asr_key()
     assert plain.llm_key() == Settings(clean_slides=True).llm_key()
@@ -273,7 +244,6 @@ def test_defaults_match_the_measured_window():
     cfg = Settings()
     assert (cfg.clean_window, cfg.clean_samples) == (150.0, 15)
     assert not cfg.clean_slides  # включается вручную: этап не бесплатный
-    assert cfg.inpaint_backend == "none"  # придуманных пикселей по умолчанию нет
 
 
 # --------------------------------------------------------------------------- #
@@ -288,38 +258,11 @@ def chalkboard(path: Path, size=(400, 240)) -> Path:
     pixels[80:110, 165:195] = (200, 150, 120)  # лицо: оранжевое
     Image.fromarray(pixels).save(path)
     return path
-
-
-
-
-
-
-def test_editor_choice():
-    from lecture2pdf.imageedit import QwenImageEditor
-
-    assert make_editor(Settings()) is None
-    assert isinstance(make_editor(Settings(inpaint_backend="qwen")), QwenImageEditor)
-
-
-
 def test_mask_no_longer_depends_on_colour():
     """Правило «лектор насыщенный и не в тон доски» было выведено на одной
     зелёной доске и на белую не переносилось. Настроек цвета больше нет."""
     fields = {f for f in vars(Settings()).keys()}
     assert not {"person_saturation", "person_hue_shift"} & fields
-
-
-def test_offload_is_on_by_default():
-    """20B в bf16 — около 40 ГБ: без поблочной выгрузки модель не поместится."""
-    assert Settings().inpaint_offload
-
-
-def test_editor_says_what_to_download(tmp_path: Path):
-    editor = make_editor(Settings(inpaint_backend="qwen", qwen_image_model="Qwen/нет-такой"))
-    note = editor.check()
-    assert not note.startswith("OK")
-    assert "uv run hf download Qwen/нет-такой" in note
-
 # --------------------------------------------------------------------------- #
 # Маска следа: из времени, а не из цвета
 # --------------------------------------------------------------------------- #
@@ -390,42 +333,6 @@ def test_writing_is_not_mistaken_for_a_ghost(tmp_path: Path, monkeypatch):
     assert not ghost[145, 250]
     assert not ghost[145, 230]
     assert ghost[130, 190]        # а лектор — след
-
-
-def test_ghost_mask_rejects_an_implausible_result(tmp_path: Path):
-    """Если «следом» оказалась половина рамки, считать нечего — кадр не трогаем."""
-    huge = tmp_path / "ghost.png"
-    Image.fromarray(np.full((240, 400), 255, dtype=np.uint8)).save(huge)
-    out = tmp_path / "mask.png"
-    assert cleanup.ghost_mask(huge, Settings(), (0, 0, 400, 240), out) is None
-    assert not out.exists()
-
-
-def test_empty_ghost_means_nothing_to_paint(tmp_path: Path):
-    empty = tmp_path / "ghost.png"
-    Image.fromarray(np.zeros((240, 400), dtype=np.uint8)).save(empty)
-    assert cleanup.ghost_mask(empty, Settings(), (0, 0, 400, 240), tmp_path / "m.png") is None
-
-
-def test_generated_pixels_land_only_inside_the_ghost(tmp_path: Path, monkeypatch):
-    """Гарантия та же, что была: за пределами маски файл не меняется."""
-    monkeypatch.setattr(cleanup, "grab_frame", moving_grabber(STANDING))
-    image = board_image(tmp_path / "slide.png", person_x=160)
-    ghost = tmp_path / "ghost.png"
-    cleanup.median_patch(
-        Path("v.mp4"), 100.0, image, (100, 40, 300, 220), tmp_path / "frames", ghost_out=ghost
-    )
-    before = np.asarray(Image.open(image)).copy()
-
-    class Repaint:
-        def edit(self, src, out):
-            Image.new("RGB", Image.open(src).size, (255, 0, 0)).save(out)
-            return out
-
-    assert cleanup.inpaint_person(image, (100, 40, 300, 220), Settings(), Repaint(), tmp_path, ghost)
-    after = np.asarray(Image.open(image))
-    assert np.array_equal(before[:, 350:], after[:, 350:])  # снаружи — байт в байт
-    assert not np.array_equal(before, after)
 
 
 def test_occluded_frames_are_reported_for_dedup(tmp_path: Path, monkeypatch):

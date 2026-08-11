@@ -7,6 +7,7 @@ from pathlib import Path
 from .. import languages
 from ..config import Settings
 from ..models import LectureDoc
+from ..slide_placement import normalize_slide_markers, parse_slide_marker
 from ..utils import fmt_ts
 
 
@@ -31,35 +32,49 @@ def to_markdown(doc: LectureDoc, cfg: Settings, image_base: Path | None = None) 
         out += [f"{i}. {item}" for i, item in enumerate(doc.outline, 1)]
         out.append("")
 
+    used_slides: set[int] = set()
     for section in doc.sections:
         out.append(f"## {section.title}")
         if cfg.include_timecodes:
             out.append("")
             out.append(f"`{fmt_ts(section.start, True)} – {fmt_ts(section.end, True)}`")
         out.append("")
+        section_slides = [
+            slide
+            for index in section.slide_indices
+            if index not in used_slides and (slide := doc.slide_by_index(index))
+        ]
+        used_slides.update(slide.index for slide in section_slides)
+        body = normalize_slide_markers(section.body_md, section_slides, section.title)
         if cfg.include_slides_in_pdf:
-            for index in section.slide_indices:
+            rendered: list[str] = []
+            for line in body.splitlines():
+                marker = parse_slide_marker(line)
+                if not marker:
+                    rendered.append(line)
+                    continue
+                index, caption = marker
                 slide = doc.slide_by_index(index)
                 if not slide:
                     continue
                 path = Path(slide.image)
                 if image_base:
                     try:
-                        path = Path(path).relative_to(image_base)
+                        path = path.relative_to(image_base)
                     except ValueError:
                         pass
-                out += [f"![{t('slide')} {slide.index}]({path.as_posix()})", ""]
-        out += [section.body_md.strip(), ""]
+                rendered += [f"![{caption}]({path.as_posix()})", f"*{caption}*"]
+            body = "\n".join(rendered)
+        else:
+            body = "\n".join(
+                line for line in body.splitlines() if not parse_slide_marker(line)
+            )
+        out += [body.strip(), ""]
 
     if doc.glossary:
         out += [f"## {t('glossary')}", ""]
         out += [f"- **{term}** — {definition}" for term, definition in doc.glossary]
         out.append("")
-
-    if doc.key_formulas:
-        out += [f"## {t('formulas')}", ""]
-        for latex in doc.key_formulas:
-            out += ["$$", latex, "$$", ""]
 
     return "\n".join(out).rstrip() + "\n"
 

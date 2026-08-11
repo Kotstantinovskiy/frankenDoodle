@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from . import languages, prompting
-from .config import Settings, default_whisper_backend
+from .config import Settings
 from .pipeline import STAGES, run_pipeline
 from .support import require_supported_llm, support_lines
 from .utils import fmt_duration
@@ -22,20 +22,13 @@ from .utils import fmt_duration
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lecture2pdf",
-        description="Конспект видеолекции локально (Gemma 4/Qwen 3.6 + Whisper/Parakeet)",
+        description="Конспект видеолекции локально (Gemma 4/Qwen 3.6 + Parakeet)",
     )
     p.add_argument("video", type=Path, nargs="?", help="путь к видеофайлу")
     p.add_argument("--out", type=Path, default=None, help="куда положить результат")
-    p.add_argument("--backend", choices=["ollama", "mlx", "cuda"], default="ollama")
+    p.add_argument("--backend", choices=["ollama", "mlx", "cuda", "vllm"], default="ollama")
     p.add_argument("--model", default=None, help="переопределить модель LLM")
     p.add_argument("--fp16", action="store_true", help="cuda: грузить веса в bf16, а не в 4 бита")
-    p.add_argument(
-        "--asr",
-        choices=["parakeet", "whisper"],
-        default="parakeet",
-        help="поддерживаемый ASR: parakeet или whisper",
-    )
-    p.add_argument("--whisper", default=None, help="веса whisper")
     p.add_argument(
         "--device",
         default=None,
@@ -43,9 +36,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--asr-device", default=None, help="видеокарта только для распознавания")
     p.add_argument(
+        "--vllm-url",
+        default="http://127.0.0.1:8000/v1",
+        help="OpenAI-совместимый endpoint vLLM",
+    )
+    p.add_argument(
+        "--llm-concurrency", type=int, default=1, help="одновременных разделов для vLLM"
+    )
+    p.add_argument(
+        "--asr-batch-size", type=int, default=1, help="кусков Parakeet в одном GPU-батче"
+    )
+    p.add_argument(
         "--language",
         default="ru",
-        choices=[lang.code for lang in languages.SPEECH_LANGUAGES] + [""],
+        choices=[lang.code for lang in languages.PARAKEET_LANGUAGES] + [""],
         help="язык лекции ('' — автоопределение)",
     )
     p.add_argument(
@@ -80,20 +84,12 @@ def _parser() -> argparse.ArgumentParser:
         help="обрезать кадры до доски/экрана и убирать с них лектора",
     )
     p.add_argument(
-        "--inpaint",
-        choices=["none", "qwen"],
-        default="none",
-        help="дорисовывать ли доску там, где лектор простоял всё окно "
-             "(Qwen-Image-Edit)",
-    )
-    p.add_argument(
         "--no-live-mask",
         action="store_true",
         help="не исключать врезку с камерой из сравнения кадров",
     )
     p.add_argument("--thinking", action="store_true", help="включить reasoning-режим (медленно)")
     p.add_argument("--no-slides-in-pdf", action="store_true")
-    p.add_argument("--asr-prompt", default="", help="тема/термины лекции для whisper")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -144,7 +140,6 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = Settings(
         llm_backend=args.backend,
-        asr_backend="parakeet" if args.asr == "parakeet" else default_whisper_backend(),
         language=args.language or None,
         doc_language=args.doc_language,
         detail=args.detail,
@@ -154,13 +149,16 @@ def main(argv: list[str] | None = None) -> int:
         use_vision=not args.no_vision,
         llm_dedup=not args.no_llm_dedup,
         clean_slides=args.clean_slides,
-        inpaint_backend=args.inpaint,
         mask_live_video=not args.no_live_mask,
         thinking=args.thinking,
         include_slides_in_pdf=not args.no_slides_in_pdf,
-        asr_prompt=args.asr_prompt,
+        vllm_base_url=args.vllm_url,
+        llm_concurrency=max(1, args.llm_concurrency),
+        asr_batch_size=max(1, args.asr_batch_size),
     )
-    cfg.hf_load_4bit = not args.fp16
+    cfg.hf_load_4bit = not args.fp16 if args.backend == "cuda" else False
+    if args.backend == "vllm":
+        cfg.hf_load_8bit = False
     if args.device:
         cfg.hf_device = cfg.asr_device = args.device
     if args.asr_device:
@@ -172,12 +170,6 @@ def main(argv: list[str] | None = None) -> int:
             cfg.mlx_model = args.model
         else:
             cfg.hf_model = args.model
-    if args.whisper:
-        if cfg.asr_backend == "mlx":
-            cfg.whisper_model = args.whisper
-        else:
-            cfg.faster_whisper_model = args.whisper
-
     try:
         require_supported_llm(cfg.llm_model_id)
     except ValueError as exc:

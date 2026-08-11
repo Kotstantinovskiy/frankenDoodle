@@ -14,6 +14,10 @@ SECTION_CONTEXT = dict(
     start="0:12:00",
     end="0:18:30",
     slide_kind="vision",
+    slide_refs=[
+        {"index": 7, "image_number": 1, "ocr_text": "Признак Даламбера"},
+        {"index": 9, "image_number": 2, "ocr_text": "Интегральный признак"},
+    ],
     ocr_text="Признак Даламбера",
     transcript="речь лектора",
 )
@@ -75,10 +79,20 @@ def test_detail_changes_the_instruction(detail: str):
 def test_slide_kind_switches_the_note():
     prompts = Prompts("ru")
     vision = prompts.render("section.user", **{**SECTION_CONTEXT, "slide_kind": "vision"})
-    none = prompts.render("section.user", **{**SECTION_CONTEXT, "slide_kind": "none", "ocr_text": ""})
-    assert "слайд с экрана" in vision
+    none = prompts.render(
+        "section.user",
+        **{**SECTION_CONTEXT, "slide_kind": "none", "slide_refs": [], "ocr_text": ""},
+    )
+    assert "изображения слайдов" in vision
     assert "Слайда для этого фрагмента нет" in none
-    assert "Текст со слайда" not in none
+    assert "ID 7" in vision and "ID 9" in vision
+
+
+@pytest.mark.parametrize("language", ["ru", "en"])
+def test_section_prompt_requires_positioned_captioned_slide_markers(language):
+    system = Prompts(language).render("section.system", detail="standard")
+    assert "[[SLIDE:<ID>|<" in system
+    assert "3" in system and "8" in system
 
 
 def test_missing_variable_fails_loudly():

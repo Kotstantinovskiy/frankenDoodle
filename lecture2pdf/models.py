@@ -151,6 +151,8 @@ class LectureDoc:
     outline: list[str] = field(default_factory=list)
     sections: list[Section] = field(default_factory=list)
     glossary: list[tuple[str, str]] = field(default_factory=list)
+    # Legacy field retained so previously generated document.json files still load.
+    # Renderers intentionally do not create a separate formula index anymore.
     key_formulas: list[str] = field(default_factory=list)
     slides: list[Slide] = field(default_factory=list)
 

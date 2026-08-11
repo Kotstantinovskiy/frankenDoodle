@@ -7,7 +7,6 @@ LaTeX есть движок pdf_latex (tectonic/xelatex).
 
 from __future__ import annotations
 
-import datetime as dt
 import logging
 from pathlib import Path
 
@@ -36,6 +35,7 @@ from reportlab.platypus.tableofcontents import TableOfContents
 from .. import languages
 from ..config import Settings
 from ..models import LectureDoc
+from ..slide_placement import normalize_slide_markers
 from ..utils import fmt_ts
 from . import mathimg
 from .fonts import BODY, HEAD, MONO, register_fonts
@@ -48,6 +48,7 @@ from .markdown_ast import (
     Paragraph as MdParagraph,
     Rule,
     Run,
+    SlideBlock,
     TableBlock,
     parse_markdown,
 )
@@ -348,8 +349,6 @@ class ReportLabRenderer:
     # ---- титул ----
     def _cover(self) -> list:
         s = self.styles
-        generated = dt.datetime.now().strftime("%d.%m.%Y %H:%M")
-        model = self.cfg.llm_model_id
         return [
             Spacer(1, 55 * mm),
             Paragraph(_escape(self.doc.title), s["title"]),
@@ -362,12 +361,6 @@ class ReportLabRenderer:
             Paragraph(
                 self.t("duration") + ": "
                 + languages.format_duration(self.doc.duration, self.cfg.doc_language),
-                s["subtitle"],
-            ),
-            Spacer(1, 40 * mm),
-            Paragraph(
-                f"{self.t('generated')} {generated}<br/>"
-                f"ASR: {self.cfg.asr_model_id}<br/>LLM: {model}",
                 s["subtitle"],
             ),
         ]
@@ -402,6 +395,7 @@ class ReportLabRenderer:
     def _sections(self) -> list:
         s = self.styles
         story: list = []
+        used_slides: set[int] = set()
         for section in self.doc.sections:
             opening: list = [Paragraph(_escape(section.title), s["h1"])]
             if self.cfg.include_timecodes:
@@ -412,75 +406,47 @@ class ReportLabRenderer:
                     )
                 )
 
-            slides: list = []
-            if self.cfg.include_slides_in_pdf:
-                found = [self.doc.slide_by_index(i) for i in section.slide_indices]
-                slides = self._slide_rows([s for s in found if s])
-
+            section_slides = [
+                slide
+                for index in section.slide_indices
+                if index not in used_slides and (slide := self.doc.slide_by_index(index))
+            ]
+            used_slides.update(slide.index for slide in section_slides)
+            body = normalize_slide_markers(section.body_md, section_slides, section.title)
+            if not self.cfg.include_slides_in_pdf:
+                body = normalize_slide_markers(body, [], section.title)
             blocks: list = []
-            for block in parse_markdown(section.body_md):
+            for block in parse_markdown(body):
                 blocks += self._render_block(block)
 
-            # заголовок, первый слайд и начало текста уезжают на новую страницу
-            # вместе — иначе раздел открывается одним заголовком в подвале
-            head = opening + slides[:1] + blocks[:1]
+            # Заголовок и начало текста уезжают на новую страницу вместе —
+            # иначе раздел открывается одним заголовком в подвале.
+            head = opening + blocks[:1]
             story.append(KeepTogether(head))
-            story += slides[1:] + blocks[1:]
+            story += blocks[1:]
         return story
 
-    def _caption(self, slide) -> str:
-        # Без таймкодов: у раздела уже есть свой интервал в заголовке, а три
-        # момента показа под каждой картинкой — шум, который читать незачем.
-        return self.t("slide") + " " + str(slide.index)
-
-    def _slide_cell(self, slide, max_w: float, max_h: float) -> list | None:
+    def _slide(self, index: int, caption: str) -> list:
+        slide = self.doc.slide_by_index(index)
+        if not slide:
+            return []
         path = Path(slide.image)
         if not path.exists():
-            return None
+            return []
         try:
             from PIL import Image as PILImage
 
             with PILImage.open(path) as img:
                 width, height = img.size
         except Exception:  # noqa: BLE001
-            return None
-        scale = min(max_w / width, max_h / height)
-        return [
-            Image(str(path), width=width * scale, height=height * scale),
-            Paragraph(_escape(self._caption(slide)), self.styles["caption"]),
-        ]
-
-    def _slide_rows(self, slides: list) -> list:
-        """Слайды по два в ряд: стопкой они занимают страницу целиком."""
-        if not slides:
             return []
         page_h = PAGE_H - 2 * MARGIN
-        if len(slides) == 1:
-            cell = self._slide_cell(slides[0], self.frame_width * 0.72, page_h * 0.26)
-            return [KeepTogether(cell)] if cell else []
-
-        column = self.frame_width / 2 - 6
-        cells = [self._slide_cell(s, column - 8, page_h * 0.20) for s in slides]
-        cells = [c for c in cells if c]
-        rows: list = []
-        for i in range(0, len(cells), 2):
-            pair = cells[i : i + 2]
-            if len(pair) == 1:
-                pair.append([Spacer(1, 1)])
-            table = Table([pair], colWidths=[column, column], hAlign="CENTER")
-            table.setStyle(
-                TableStyle(
-                    [
-                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                    ]
-                )
-            )
-            rows.append(table)
-        return rows
+        scale = min((self.frame_width * 0.78) / width, (page_h * 0.30) / height)
+        content = [
+            Image(str(path), width=width * scale, height=height * scale),
+            Paragraph(_escape(caption), self.styles["caption"]),
+        ]
+        return [KeepTogether(content)]
 
     # ---- блоки markdown ----
     def _render_block(self, block: Block) -> list:
@@ -512,6 +478,9 @@ class ReportLabRenderer:
 
         if isinstance(block, MathBlock):
             return self._display_math(block.latex)
+
+        if isinstance(block, SlideBlock):
+            return self._slide(block.index, block.caption)
 
         if isinstance(block, TableBlock):
             return self._table(block)
@@ -580,10 +549,6 @@ class ReportLabRenderer:
                         s["body"],
                     )
                 )
-        if self.doc.key_formulas:
-            story.append(Paragraph(self.t("formulas"), s["h1"]))
-            for latex in self.doc.key_formulas:
-                story += self._display_math(latex)
         return story
 
 

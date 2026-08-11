@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from lecture2pdf.render import latex_out, markdown_out, mathimg
-from lecture2pdf.render.pdf_reportlab import render_pdf
+from lecture2pdf.render.pdf_reportlab import ReportLabRenderer, render_pdf
 
 
 def test_math_renders_common_lecture_formulas(tmp_path: Path):
@@ -46,11 +46,14 @@ def test_reportlab_pdf_is_built(doc, cfg, tmp_path: Path):
     assert len(data) > 20_000  # титул, содержание, слайд, формулы
 
 
-def test_markdown_export_keeps_formulas(doc, cfg):
+def test_markdown_keeps_section_formulas_and_glossary_without_formula_index(doc, cfg):
     text = markdown_out.to_markdown(doc, cfg)
     assert doc.title in text
     assert "$$" in text
     assert "Словарь терминов" in text
+    assert "Основные формулы" not in text
+    # Эта формула есть и в разделе, и в legacy key_formulas: выводится только раздел.
+    assert text.count(r"\sum_{n=1}^{\infty} a_n") == 1
 
 
 def test_latex_escaping():
@@ -68,6 +71,19 @@ def test_tex_source_is_generated(doc, cfg):
     # у \section есть вариант для оглавления: в закладки PDF формулы не пускаем
     assert "\\section[" in tex
     assert "pmatrix" in tex  # матрицы доезжают до LaTeX без потерь
+    assert "Основные формулы" not in tex
+    assert "Словарь терминов" in tex
+    assert "ASR:" not in tex and "LLM:" not in tex
+
+
+def test_reportlab_back_matter_ignores_legacy_formula_index(doc, cfg, tmp_path, monkeypatch):
+    renderer = ReportLabRenderer(doc, cfg, tmp_path / "math")
+
+    def fail_on_formula(_latex):
+        pytest.fail("legacy key_formulas must not be rendered")
+
+    monkeypatch.setattr(renderer, "_display_math", fail_on_formula)
+    assert renderer._back_matter()  # словарь терминов по-прежнему добавлен
 
 
 def test_section_title_with_a_formula_is_not_escaped(doc, cfg):
@@ -108,14 +124,44 @@ def test_latex_pdf_survives_spaces_and_cyrillic_in_paths(doc, cfg, tmp_path: Pat
     assert pdf.exists() and pdf.read_bytes().startswith(b"%PDF")
 
 
-def test_slide_captions_carry_no_timecodes(doc, cfg):
-    """Интервал раздела есть в заголовке; три момента показа под каждой
-    картинкой — шум."""
+def test_slide_is_placed_between_paragraphs_with_descriptive_caption(doc, cfg):
     doc.slides[0].occurrences = [(2698.0, 2704.0), (2704.0, 2848.0)]
+    doc.sections[0].body_md = (
+        "Определение сходимости.\n\n"
+        "[[SLIDE:1|Критерий сходимости числового ряда]]\n\n"
+        "Следствие из критерия."
+    )
     cfg.include_timecodes = True
 
     tex = latex_out.LatexRenderer(doc, cfg).build_tex()
     assert "0:44:58" not in tex
-    assert "Слайд 1" in tex
+    assert "Критерий сходимости числового ряда" in tex
+    assert tex.index("Определение сходимости") < tex.index("includegraphics")
+    assert tex.index("includegraphics") < tex.index("Следствие из критерия")
+    assert "minipage" not in tex  # один слайд на строку, без парной сетки
     # интервал самого раздела при этом остался
     assert "0:00:00" in tex or "–" in tex
+
+
+def test_markdown_places_each_unique_slide_only_once(doc, cfg):
+    doc.sections[0].body_md = (
+        "До изображения.\n\n"
+        "[[SLIDE:1|Критерий сходимости числового ряда]]\n\n"
+        "После изображения."
+    )
+    doc.sections[1].body_md += "\n\n[[SLIDE:1|Повтор того же слайда]]"
+
+    text = markdown_out.to_markdown(doc, cfg)
+    assert text.count("slide_001.png") == 1
+    assert text.index("До изображения") < text.index("slide_001.png")
+    assert text.index("slide_001.png") < text.index("После изображения")
+    assert "Критерий сходимости числового ряда" in text
+
+
+def test_reportlab_cover_hides_generation_and_model_metadata(doc, cfg, tmp_path):
+    cover = ReportLabRenderer(doc, cfg, tmp_path / "math")._cover()
+    text = " ".join(
+        item.getPlainText() for item in cover if hasattr(item, "getPlainText")
+    )
+    assert "Собрано локально" not in text
+    assert "ASR:" not in text and "LLM:" not in text

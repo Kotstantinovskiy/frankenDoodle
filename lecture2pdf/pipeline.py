@@ -117,11 +117,6 @@ def run_pipeline(
         media.extract_audio(video, wav, info.duration, progress)
 
     # ---------- 3. расшифровка ----------
-    if cfg.effective_asr_backend() != cfg.asr_backend:
-        warnings.append(
-            f"Parakeet не знает язык «{cfg.language}» — расшифровка пойдёт "
-            f"через Whisper ({cfg.whisper_model})."
-        )
     transcript_cache = work / f"transcript_{cfg.asr_key()}.json"
     cached = read_json(transcript_cache)
     if cached:
@@ -132,7 +127,7 @@ def run_pipeline(
         transcript = asr.transcribe(wav, info.duration, cfg, work / "asr", progress)
         write_json(transcript_cache, transcript.to_dict())
     if not transcript.segments:
-        raise RuntimeError("Whisper не распознал ни одной реплики — проверьте звук в файле")
+        raise RuntimeError("Parakeet не распознал ни одной реплики — проверьте звук в файле")
 
     # ---------- 4. слайды ----------
     slides: list[Slide] = []
@@ -320,7 +315,7 @@ def run_pipeline(
             "doc_language": cfg.doc_language,
             "detail": cfg.detail,
             "llm": cfg.llm_model_id,
-            "whisper": cfg.whisper_model,
+            "asr": cfg.asr_model_id,
             "sections": len(doc.sections),
             "slides": len(doc.slides),
             "duration": info.duration,

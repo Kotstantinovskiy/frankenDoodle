@@ -18,9 +18,7 @@ from lecture2pdf import hfcache, languages, library
 from lecture2pdf.config import (
     DEFAULT_MLX_MODEL,
     DEFAULT_OLLAMA_MODEL,
-    DEFAULT_WHISPER_MLX,
     Settings,
-    default_whisper_backend,
 )
 from lecture2pdf.llm import LLMError, OllamaClient
 from lecture2pdf.support import is_supported_llm, support_lines
@@ -48,20 +46,10 @@ STAGE_WEIGHTS = {
 }
 STAGE_TITLES = dict(STAGES)
 
-ASR_LABELS = {"parakeet": "Parakeet", "whisper": "Whisper"}
-# Замеры на реальной лекции, один и тот же кусок на M4 Pro
-ASR_CAPTIONS = {
-    "parakeet": (
-        "NVIDIA Parakeet TDT 0.6B v3. Вдвое быстрее Whisper (RTFx 75 против 39) и "
-        "лучше держит пунктуацию на длинных кусках. Знает 25 европейских языков, "
-        "включая русский; язык определяет сам, подсказку с терминами не принимает."
-    ),
-    "whisper": (
-        "OpenAI Whisper large-v3-turbo. Медленнее, зато 99 языков, явное указание "
-        "языка и подсказка с терминами. Берите для языков за пределами Европы или "
-        "если в лекции много специфического жаргона."
-    ),
-}
+ASR_CAPTION = (
+    "NVIDIA Parakeet TDT 0.6B v3. Поддерживает 25 европейских языков, "
+    "включая русский; язык определяет автоматически."
+)
 
 CAPTURE_LABELS = {
     "auto": "определить",
@@ -88,8 +76,7 @@ CAPTURE_CAPTIONS = {
     ),
 }
 
-INPAINT_LABELS = {"none": "оставить как есть", "qwen": "дорисовать"}
-BACKEND_LABELS = {"ollama": "Ollama", "mlx": "MLX", "cuda": "CUDA"}
+BACKEND_LABELS = {"ollama": "Ollama", "mlx": "MLX", "cuda": "CUDA", "vllm": "vLLM"}
 BACKEND_HELP = (
     "На чём считать конспект. Ollama работает и на Apple Silicon, и на NVIDIA; "
     "MLX — только Apple Silicon; CUDA — только NVIDIA, зато любые веса с Hugging Face."
@@ -110,6 +97,10 @@ BACKEND_CAPTIONS = {
         "Только NVIDIA. Нужен, когда весов нет в реестре Ollama, требуется своя "
         "квантизация или конкретная ревизия репозитория. Ориентир по VRAM для 35B: "
         "bf16 ≈ 70 ГБ, 8 бит ≈ 35 ГБ, 4 бита ≈ 20 ГБ. До 8B хватает 8–16 ГБ."
+    ),
+    "vllm": (
+        "OpenAI-совместимый сервер vLLM на NVIDIA. Несколько разделов отправляются "
+        "одновременно, а continuous batching повышает общую пропускную способность."
     ),
 }
 
@@ -161,7 +152,7 @@ def sidebar() -> Settings:
         st.info("\n".join(support_lines()))
         cfg.llm_backend = st.radio(
             "Ускорение",
-            ["ollama", "mlx", "cuda"],
+            ["ollama", "mlx", "cuda", "vllm"],
             horizontal=True,
             format_func=BACKEND_LABELS.get,
             help=BACKEND_HELP,
@@ -223,18 +214,24 @@ def sidebar() -> Settings:
                     "Не поддерживаются и недоступны для выбора: "
                     + ", ".join(model.repo_id for model in unsupported)
                 )
-            cfg.hf_device = device_picker(
-                "Видеокарта",
-                "hf_device",
-                "auto раскладывает модель по всем видимым картам. Конкретная карта "
-                "нужна, когда хочется гонять несколько видео параллельно — по процессу "
-                "на карту.",
-            )
-            cfg.hf_load_4bit = st.checkbox(
-                "Грузить в 4 бита", value=True,
-                help="35B в bf16 требует ~70 ГБ VRAM, в 4 битах — около 20. "
-                     "Нужен bitsandbytes; без него веса пойдут в bf16.",
-            )
+            if cfg.llm_backend == "cuda":
+                cfg.hf_device = device_picker(
+                    "Видеокарта",
+                    "hf_device",
+                    "auto раскладывает модель по всем видимым картам. Конкретная карта "
+                    "нужна, когда хочется гонять несколько видео параллельно — по процессу "
+                    "на карту.",
+                )
+                cfg.hf_load_4bit = st.checkbox(
+                    "Грузить в 4 бита", value=True,
+                    help="35B в bf16 требует ~70 ГБ VRAM, в 4 битах — около 20. "
+                         "Нужен bitsandbytes; без него веса пойдут в bf16.",
+                )
+            else:
+                cfg.hf_load_4bit = False
+                cfg.hf_load_8bit = False
+                cfg.vllm_base_url = st.text_input("Endpoint vLLM", cfg.vllm_base_url)
+                cfg.llm_concurrency = st.slider("Параллельных разделов", 1, 8, 4)
             st.caption(f"Кэш: `{hfcache.cache_root()}`")
 
         cfg.use_vision = st.checkbox(
@@ -277,39 +274,8 @@ def sidebar() -> Settings:
         )
 
     with st.sidebar.expander("Распознавание речи", expanded=False):
-        asr_family = st.radio(
-            "Модель",
-            ["parakeet", "whisper"],
-            horizontal=True,
-            format_func=ASR_LABELS.get,
-            key="asr_family",
-        )
-        cfg.asr_backend = (
-            "parakeet" if asr_family == "parakeet" else default_whisper_backend()
-        )
-        st.caption(ASR_CAPTIONS[asr_family])
-
-        if asr_family == "whisper" and cfg.asr_backend == "mlx":
-            cfg.whisper_model = st.selectbox(
-                "Веса Whisper",
-                [
-                    DEFAULT_WHISPER_MLX,
-                    "mlx-community/whisper-large-v3-mlx",
-                    "mlx-community/whisper-medium-mlx",
-                    "mlx-community/whisper-small-mlx",
-                ],
-                index=0,
-                help="turbo — лучший компромисс: три часа лекции примерно за 8–15 минут.",
-                key="whisper_model",
-            )
-        elif asr_family == "whisper":
-            cfg.faster_whisper_model = st.selectbox(
-                "Веса Whisper",
-                ["large-v3", "large-v3-turbo", "medium", "small"],
-                index=0,
-                help="На Linux/NVIDIA Whisper запускается через faster-whisper.",
-                key="faster_whisper_model",
-            )
+        st.markdown("**Parakeet**")
+        st.caption(ASR_CAPTION)
 
         if asr_runtime() != "mlx":
             cfg.asr_device = device_picker(
@@ -318,8 +284,9 @@ def sidebar() -> Settings:
                 "На Apple Silicon этот выбор не нужен — там MLX. На Linux с NVIDIA "
                 "распознавание можно увести на отдельную карту от модели конспекта.",
             )
+            cfg.asr_batch_size = st.slider("Кусков в GPU-батче", 1, 8, 4)
 
-        speech_codes = [None] + [lang.code for lang in languages.SPEECH_LANGUAGES]
+        speech_codes = [None] + [lang.code for lang in languages.PARAKEET_LANGUAGES]
         cfg.language = st.selectbox(
             "Язык лекции",
             speech_codes,
@@ -331,24 +298,8 @@ def sidebar() -> Settings:
                  "чем автоопределение, особенно на первых секундах записи.",
             key="speech_language",
         )
-        if asr_family == "parakeet":
-            if cfg.language and cfg.language not in languages.PARAKEET_CODES:
-                st.warning(
-                    f"Parakeet не знает «{languages.native_name(cfg.language)}» — "
-                    f"расшифровка пойдёт через Whisper."
-                )
-            else:
-                st.caption(
-                    "Parakeet определяет язык сам; выбор выше на него не влияет, "
-                    "но решает, не нужно ли откатиться на Whisper."
-                )
-
-        cfg.asr_prompt = st.text_area(
-            "Термины и тема (подсказка Whisper)", "", height=68,
-            placeholder="матанализ, ряд Тейлора, гомоморфизм, Фурье",
-            help="Пара строк со специфическими терминами заметно снижает число ошибок "
-                 "распознавания. Работает только с Whisper — Parakeet подсказку не принимает.",
-            disabled=asr_family == "parakeet",
+        st.caption(
+            "Parakeet определяет язык сам; выбор сохраняется в метаданных конспекта."
         )
 
         doc_codes = [lang.code for lang in languages.DOCUMENT_LANGUAGES]
@@ -452,26 +403,6 @@ def sidebar() -> Settings:
                 help="Человек движется, поэтому в соседних кадрах закрытый им кусок "
                      "доски открыт: туда подставляются настоящие пиксели из записи.",
             )
-            cfg.inpaint_backend = st.radio(
-                "Если лектор не сдвинулся",
-                ["none", "qwen"],
-                horizontal=True,
-                format_func=INPAINT_LABELS.get,
-                help="Когда лектор простоял на месте всё окно, брать настоящие пиксели "
-                     "неоткуда. Дорисовка — единственное место, где пиксели "
-                     "придумываются; за пределами лектора кадр не меняется.",
-                key="inpaint_backend",
-            )
-            if cfg.inpaint_backend == "qwen":
-                st.caption(
-                    "Qwen-Image-Edit, 20B: есть сборки под MLX и 4-битные кванты, "
-                    "то есть на этом маке запустится."
-                )
-                st.warning(
-                    "Модель перерисовывает кадр целиком и умеет продолжить оборванный "
-                    "штрих — а значит, может дописать штрих, которого не было. "
-                    "Для формул это худший вид ошибки."
-                )
         cfg.max_slides_per_section = st.slider("Слайдов на раздел", 1, 6, 3)
         cfg.max_slides = st.number_input("Максимум слайдов", 10, 800, 250, 10)
         cfg.use_ocr = st.checkbox("OCR слайдов", value=True)

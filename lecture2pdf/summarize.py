@@ -12,12 +12,12 @@ from .config import Settings
 from .llm import LLMClient, supports_vision
 from .models import LectureDoc, Section, Slide, Transcript
 from .prompting import Prompts, prompt_version
+from .slide_placement import normalize_slide_markers, remove_slide_markers
 from .utils import Progress, ensure_dir, fmt_duration, fmt_ts, read_json, text_key, write_json
 
 log = logging.getLogger("lecture2pdf.summarize")
 
 TITLE_RE = re.compile(r"^\s*(?:TITLE|ЗАГОЛОВОК)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
-DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 MAX_DIGEST_CHARS = 30_000
 
 
@@ -186,7 +186,7 @@ def summarize_sections(
     system = prompts.render("section.system", detail=cfg.detail)
     total = len(sections)
 
-    for i, sec in enumerate(sections):
+    def summarize_one(sec: Section) -> Section:
         key = text_key(
             prompt_version(),
             cfg.llm_key(),
@@ -212,21 +212,54 @@ def summarize_sections(
                 start=fmt_ts(sec.start, True),
                 end=fmt_ts(sec.end, True),
                 slide_kind="vision" if images else ("ocr" if any(sec.slide_texts) else "none"),
+                slide_refs=[
+                    {
+                        "index": slide.index,
+                        "image_number": number,
+                        "ocr_text": slide.ocr_text.strip(),
+                    }
+                    for number, slide in enumerate(
+                        (by_index[j] for j in sec.slide_indices if j in by_index), 1
+                    )
+                ],
                 ocr_text="\n\n".join(t.strip() for t in sec.slide_texts if t.strip()),
                 transcript=sec.transcript_text,
             )
             raw = client.chat(
                 [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 images=images or None,
-                on_token=on_token,
+                # Потоки нескольких разделов нельзя смешивать в одном UI-буфере.
+                on_token=on_token if cfg.llm_concurrency <= 1 else None,
             )
             sec.title, sec.body_md = parse_section_answer(raw, sec)
+
+        section_slides = [by_index[j] for j in sec.slide_indices if j in by_index]
+        sec.body_md = normalize_slide_markers(sec.body_md, section_slides, sec.title)
+        if not cached:
             write_json(cache_path, {"title": sec.title, "body_md": sec.body_md})
 
-        if on_section:
-            on_section(sec)
-        if progress:
-            progress((i + 1) / total, f"раздел {i + 1}/{total}: {sec.title or '…'}")
+        return sec
+
+    workers = max(1, min(int(cfg.llm_concurrency), total))
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        log.info("суммаризация %d разделов в %d параллельных запросах", total, workers)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="llm-section") as pool:
+            completed = pool.map(summarize_one, sections)
+            for i, sec in enumerate(completed):
+                if on_section:
+                    on_section(sec)
+                if progress:
+                    progress((i + 1) / total, f"раздел {i + 1}/{total}: {sec.title or '…'}")
+    else:
+        for i, sec in enumerate(sections):
+            summarize_one(sec)
+
+            if on_section:
+                on_section(sec)
+            if progress:
+                progress((i + 1) / total, f"раздел {i + 1}/{total}: {sec.title or '…'}")
 
     return sections
 
@@ -257,7 +290,7 @@ def parse_section_answer(raw: str, sec: Section) -> tuple[str, str]:
 def build_digest(sections: list[Section], limit_per_section: int = 700) -> str:
     parts = []
     for sec in sections:
-        body = re.sub(r"\n{2,}", "\n", sec.body_md).strip()
+        body = re.sub(r"\n{2,}", "\n", remove_slide_markers(sec.body_md)).strip()
         if len(body) > limit_per_section:
             body = body[:limit_per_section].rsplit(" ", 1)[0] + "…"
         parts.append(
@@ -440,24 +473,6 @@ def parse_digest(raw: str) -> dict:
     }
 
 
-# --------------------------------------------------------------------------- #
-def collect_key_formulas(sections: list[Section], limit: int = 30) -> list[str]:
-    """Указатель формул собираем кодом: надёжнее, чем просить об этом модель."""
-    seen: set[str] = set()
-    formulas: list[str] = []
-    for sec in sections:
-        for match in DISPLAY_MATH_RE.finditer(sec.body_md):
-            formula = " ".join(match.group(1).split())
-            norm = formula.replace(" ", "")
-            if len(norm) < 6 or norm in seen:
-                continue
-            seen.add(norm)
-            formulas.append(formula)
-            if len(formulas) >= limit:
-                return formulas
-    return formulas
-
-
 def assemble_document(
     sections: list[Section],
     slides: list[Slide],
@@ -475,5 +490,4 @@ def assemble_document(
         glossary=[tuple(g) for g in digest.get("glossary", [])],
         sections=sections,
         slides=slides,
-        key_formulas=collect_key_formulas(sections),
     )

@@ -41,6 +41,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpus", type=int, nargs="+", default=[0, 2, 3])
     parser.add_argument("--language", default="ru")
     parser.add_argument("--detail", choices=["brief", "standard", "detailed"], default="standard")
+    parser.add_argument("--llm-backend", choices=["cuda", "vllm"], default="cuda")
+    parser.add_argument("--vllm-url", default="http://127.0.0.1:8000/v1")
+    parser.add_argument("--llm-concurrency", type=int, default=4)
+    parser.add_argument("--asr-batch-size", type=int, default=1)
     return parser.parse_args()
 
 
@@ -73,7 +77,17 @@ def result_payload(result: PipelineResult, video: Path, started_at: str) -> dict
     }
 
 
-def worker(gpu: int, videos: list[str], run_dir_text: str, language: str, detail: str) -> None:
+def worker(
+    gpu: int,
+    videos: list[str],
+    run_dir_text: str,
+    language: str,
+    detail: str,
+    llm_backend: str,
+    vllm_url: str,
+    llm_concurrency: int,
+    asr_batch_size: int,
+) -> None:
     run_dir = Path(run_dir_text)
     configure_logging(run_dir / "logs" / f"gpu_{gpu}.log")
     log = logging.getLogger(f"batch.gpu{gpu}")
@@ -81,16 +95,22 @@ def worker(gpu: int, videos: list[str], run_dir_text: str, language: str, detail
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
     cfg = Settings(
-        llm_backend="cuda",
+        llm_backend=llm_backend,
         hf_model=GEMMA_MODEL,
-        hf_load_4bit=True,
+        hf_load_4bit=False,
+        hf_load_8bit=llm_backend == "cuda",
         hf_device=f"cuda:{gpu}",
-        asr_backend="parakeet",
+        vllm_base_url=vllm_url,
+        llm_concurrency=max(1, llm_concurrency),
         parakeet_model=PARAKEET_MODEL,
         asr_device=f"cuda:{gpu}",
+        asr_batch_size=max(1, asr_batch_size),
         language=language,
         doc_language=language,
         detail=detail,
+        clean_slides=True,
+        clean_crop=True,
+        clean_person=True,
         work_root=run_dir / "work_cache",
     )
     write_json(run_dir / "configs" / f"gpu_{gpu}.json", cfg.to_dict())
@@ -205,6 +225,10 @@ def main() -> int:
         "models": {"llm": GEMMA_MODEL, "asr": PARAKEET_MODEL},
         "language": args.language,
         "detail": args.detail,
+        "llm_backend": args.llm_backend,
+        "vllm_url": args.vllm_url if args.llm_backend == "vllm" else None,
+        "llm_concurrency": args.llm_concurrency,
+        "asr_batch_size": args.asr_batch_size,
         "gpus": args.gpus,
         "videos": [
             {"path": str(video), "duration_seconds": durations[str(video)]}
@@ -223,7 +247,17 @@ def main() -> int:
     for gpu in args.gpus:
         process = context.Process(
             target=worker,
-            args=(gpu, [str(v) for v in assignments[gpu]], str(run_dir), args.language, args.detail),
+            args=(
+                gpu,
+                [str(v) for v in assignments[gpu]],
+                str(run_dir),
+                args.language,
+                args.detail,
+                args.llm_backend,
+                args.vllm_url,
+                args.llm_concurrency,
+                args.asr_batch_size,
+            ),
             name=f"lecture2pdf-gpu-{gpu}",
         )
         process.start()

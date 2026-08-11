@@ -15,15 +15,10 @@ SUPPORTED_LLM_FAMILIES = {
 }
 
 SUPPORTED_ASR_FAMILIES = {
-    "whisper": "Whisper",
     "parakeet": "Parakeet",
 }
 
-# ASR backend names are implementation details.  Both MLX Whisper and
-# faster-whisper are the same public, supported Whisper family.
 ASR_BACKEND_FAMILIES = {
-    "mlx": "whisper",
-    "faster-whisper": "whisper",
     "parakeet": "parakeet",
 }
 
@@ -69,6 +64,6 @@ def support_lines() -> list[str]:
     """Human-readable compatibility matrix used by CLI and UI."""
     return [
         "LLM: Gemma 4, Qwen 3.6",
-        "ASR: Whisper, Parakeet",
+        "ASR: Parakeet",
         "Другие семейства моделей не поддерживаются.",
     ]

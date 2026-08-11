@@ -6,6 +6,7 @@ from lecture2pdf.render.markdown_ast import (
     ListBlock,
     MathBlock,
     Paragraph,
+    SlideBlock,
     TableBlock,
     parse_inline,
     parse_markdown,
@@ -40,6 +41,15 @@ def test_display_math_block_multiline():
     kinds = [type(b) for b in blocks]
     assert kinds == [Paragraph, MathBlock, Paragraph]
     assert "a = b" in blocks[1].latex
+
+
+def test_slide_marker_is_a_standalone_block():
+    blocks = parse_markdown(
+        "Текст до.\n\n[[SLIDE:12|Схема процесса принятия решений]]\n\nТекст после."
+    )
+    assert [type(block) for block in blocks] == [Paragraph, SlideBlock, Paragraph]
+    assert blocks[1].index == 12
+    assert blocks[1].caption == "Схема процесса принятия решений"
 
 
 def test_display_math_single_line():

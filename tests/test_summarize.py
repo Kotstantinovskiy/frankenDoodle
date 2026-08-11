@@ -4,9 +4,9 @@ from lecture2pdf.config import Settings
 from lecture2pdf.models import Section, Segment, Slide, Transcript
 from lecture2pdf.summarize import (
     build_sections,
-    collect_key_formulas,
     parse_digest,
     parse_section_answer,
+    summarize_sections,
 )
 
 
@@ -91,6 +91,41 @@ def test_parse_section_answer_without_title_line():
     assert body == raw
 
 
+def test_vllm_sections_can_run_concurrently(tmp_path):
+    import threading
+    import time
+
+    class ConcurrentClient:
+        def __init__(self):
+            self.active = 0
+            self.peak = 0
+            self.lock = threading.Lock()
+
+        def chat(self, messages, images=None, max_tokens=None, on_token=None):
+            with self.lock:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            time.sleep(0.03)
+            with self.lock:
+                self.active -= 1
+            return "TITLE: Раздел\n\nТекст раздела."
+
+    sections = [
+        Section(index=i, start=i, end=i + 1, slide_indices=[], transcript_text=f"текст {i}")
+        for i in range(1, 5)
+    ]
+    client = ConcurrentClient()
+    cfg = Settings(
+        llm_backend="vllm",
+        hf_model="google/gemma-4-31B-it",
+        use_vision=False,
+        llm_concurrency=4,
+    )
+    result = summarize_sections(sections, [], client, cfg, tmp_path)
+    assert client.peak == 4
+    assert [section.index for section in result] == [1, 2, 3, 4]
+
+
 def test_parse_digest():
     raw = """### TITLE
 Числовые ряды
@@ -148,21 +183,6 @@ def test_parse_digest_survives_garbage():
     parsed = parse_digest("")
     assert parsed["title"] == ""
     assert parsed["outline"] == []
-
-
-def test_collect_key_formulas_dedups():
-    sections = [
-        Section(
-            index=1, start=0, end=1, slide_indices=[], transcript_text="",
-            body_md="$$E = mc^2$$ и ещё $$E  =  mc^2$$",
-        ),
-        Section(
-            index=2, start=1, end=2, slide_indices=[], transcript_text="",
-            body_md=r"$$\int_0^1 f(x)\,dx$$",
-        ),
-    ]
-    formulas = collect_key_formulas(sections)
-    assert len(formulas) == 2
 
 
 def test_glossary_keeps_hyphens_inside_terms():

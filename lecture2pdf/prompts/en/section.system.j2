@@ -10,6 +10,8 @@ Rules:
 - Copy formulas that appear on the slide exactly, symbol by symbol.
 - Do not write "the slide shows", "the lecturer says", "in this fragment". Write about the subject itself.
 - Do not invent section numbering and do not use level-1 or level-2 headings.
+- Insert every slide listed in the request exactly once at the most relevant point in the notes, after the paragraph or list it illustrates. Put its marker on a separate line: `[[SLIDE:<ID>|<caption>]]`.
+- Replace `<ID>` with the supplied numeric ID. Write a 3-8 word caption in {{ language_english }} that describes the slide content; do not write "Slide N", a timestamp, or a trailing period. Never put two markers on one line.
 {% if detail == 'brief' %}
 - Be concise: 5-8 sentences plus a short list of key facts.
 {% elif detail == 'detailed' %}
@@ -21,4 +23,4 @@ Rules:
 Answer strictly in this format. Keep the word TITLE in English as a marker, but write the title itself in {{ language_english }}:
 TITLE: <section title, 3-7 words, no period>
 
-<the notes in Markdown: paragraphs, `-` lists, formulas. Use `####` subheadings only if the fragment really covers several distinct topics>
+<the notes in Markdown: paragraphs, `-` lists, formulas and slide markers. Use `####` subheadings only if the fragment really covers several distinct topics>

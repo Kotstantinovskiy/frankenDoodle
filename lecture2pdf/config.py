@@ -5,33 +5,30 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_OLLAMA_MODEL = "qwen3.6:35b-a3b"
 DEFAULT_MLX_MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit"
 DEFAULT_HF_MODEL = "Qwen/Qwen3.6-35B-A3B"
-DEFAULT_WHISPER_MLX = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_PARAKEET = "mlx-community/parakeet-tdt-0.6b-v3"
 DEFAULT_PARAKEET_HF = "nvidia/parakeet-tdt-0.6b-v3"  # те же веса для transformers
-
-
-def default_whisper_backend() -> str:
-    """Whisper implementation appropriate for the current platform."""
-    return "mlx" if sys.platform == "darwin" else "faster-whisper"
 
 
 @dataclass
 class Settings:
     # ---------- LLM ----------
-    llm_backend: str = "ollama"  # ollama | mlx | cuda
+    llm_backend: str = "ollama"  # ollama | mlx | cuda | vllm
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     ollama_host: str = "http://127.0.0.1:11434"
     mlx_model: str = DEFAULT_MLX_MODEL
-    hf_model: str = ""  # репозиторий из кэша Hugging Face, для бэкенда cuda
+    hf_model: str = ""  # репозиторий из кэша Hugging Face, для cuda/vllm
     hf_load_4bit: bool = True  # без этого 35B требует ~70 ГБ VRAM вместо ~20
+    hf_load_8bit: bool = False  # LLM.int8: точнее 4 бит и заметно компактнее bf16
     hf_device: str = "auto"
+    vllm_base_url: str = "http://127.0.0.1:8000/v1"
+    vllm_api_key: str = "EMPTY"
+    llm_concurrency: int = 1  # vLLM: сколько разделов отправлять одновременно
     num_ctx: int = 32768
     temperature: float = 0.1
     max_tokens: int = 1600
@@ -41,15 +38,11 @@ class Settings:
     llm_timeout: float = 900.0
 
     # ---------- ASR ----------
-    # parakeet вдвое быстрее whisper и лучше держит пунктуацию на длинных
-    # кусках, но знает только 25 европейских языков и не принимает подсказку
-    asr_backend: str = "parakeet"  # public families: parakeet | whisper
+    # Единственный поддерживаемый ASR — Parakeet (25 европейских языков).
     parakeet_model: str = DEFAULT_PARAKEET
     asr_device: str = "auto"  # auto | cpu | cuda:0 | cuda:1 …
-    whisper_model: str = DEFAULT_WHISPER_MLX
-    faster_whisper_model: str = "large-v3"
     language: str | None = "ru"  # None => автоопределение
-    asr_prompt: str = ""  # тема/термины лекции — заметно чинит распознавание жаргона
+    asr_batch_size: int = 1  # Parakeet/Transformers: кусков на один GPU-вызов
 
     # ---------- Слайды ----------
     sample_fps: float = 0.5  # как часто дёргаем кадры для детекции смены слайда
@@ -79,20 +72,6 @@ class Settings:
     clean_slides: bool = False
     clean_crop: bool = True  # обрезать до доски/слайда
     clean_person: bool = True  # убирать лектора
-    # Чем закрашивать место, где лектор простоял всё окно и медиана не помогла.
-    # Qwen-Image-Edit правит кадр по инструкции и потому может дописать штрих,
-    # которого не было, — поэтому её вывод берётся только внутри маски лектора.
-    inpaint_backend: str = "none"  # none | qwen
-    qwen_image_model: str = "Qwen/Qwen-Image-Edit-2509"
-    inpaint_device: str = "auto"
-    # 20B в bf16 — около 40 ГБ; без поблочной выгрузки модель не поместится
-    # почти никуда. Медленнее, но хотя бы запускается.
-    inpaint_offload: bool = True
-    # Предохранитель: если «следом лектора» оказалась половина рамки, значит
-    # посчиталось не то. Стереть доску хуже, чем оставить человека, поэтому
-    # дорисовка в таком случае просто не делается.
-    person_mask_limit: float = 0.5
-    person_mask_frame: float = 0.10  # и не больше доли всего кадра
     clean_min_area: float = 0.25  # рамка меньше четверти кадра — скорее ошибка
     # Окно, из которого берутся настоящие пиксели вместо лектора. Замеры на
     # лекции у доски: посторонних пикселей в рамке 24.8% до чистки, 5.8% при
@@ -152,47 +131,37 @@ class Settings:
     def llm_model_id(self) -> str:
         if self.llm_backend == "mlx":
             return self.mlx_model
-        if self.llm_backend == "cuda":
+        if self.llm_backend in {"cuda", "vllm"}:
             return self.hf_model
         return self.ollama_model
 
+    @property
+    def hf_quantization(self) -> str:
+        """Фактическая точность весов CUDA-бэкенда.
+
+        INT8 имеет приоритет, чтобы старые конфиги, где ``hf_load_4bit`` не
+        задавался и получил значение по умолчанию, можно было явно перевести
+        на 8 бит одним новым флагом.
+        """
+        if self.hf_load_8bit:
+            return "int8"
+        if self.hf_load_4bit:
+            return "int4"
+        return "bf16"
+
     # Ключи кэша: меняем только то, что реально влияет на конкретный этап,
     # чтобы правка температуры не заставляла заново транскрибировать 3 часа.
-    def effective_asr_backend(self) -> str:
-        """Реально используемый бэкенд.
-
-        Parakeet знает только европейские языки; если выбран японский или
-        арабский, молча считать его на нём нельзя — откатываемся на Whisper.
-        """
-        from . import languages
-
-        if (
-            self.asr_backend == "parakeet"
-            and self.language
-            and self.language not in languages.PARAKEET_CODES
-        ):
-            return default_whisper_backend()
-        return self.asr_backend
-
     @property
     def asr_model_id(self) -> str:
-        backend = self.effective_asr_backend()
-        if backend == "parakeet":
-            return self.parakeet_model
-        if backend == "faster-whisper":
-            return self.faster_whisper_model
-        return self.whisper_model
+        return self.parakeet_model
 
     def asr_key(self) -> str:
         return _key(
             [
-                self.effective_asr_backend(),
+                "parakeet",
                 self.parakeet_model,
-                self.whisper_model,
-                self.faster_whisper_model,
                 self.language,
-                self.asr_prompt,
-                self.asr_device,  # int8 на CPU и float16 на GPU дают разный текст
+                self.asr_device,
             ]
         )
 
@@ -239,11 +208,7 @@ class Settings:
                 self.clean_slides,
                 self.clean_crop,
                 self.clean_person,
-                self.inpaint_backend,
-                self.qwen_image_model if self.inpaint_backend == "qwen" else "",
                 self.clean_min_area,
-                self.person_mask_limit,
-                self.person_mask_frame,
             ]
         )
 
@@ -256,7 +221,7 @@ class Settings:
                 self.max_tokens,
                 self.thinking,
                 self.use_vision,
-                self.hf_load_4bit,
+                self.hf_quantization,
                 self.doc_language,
                 self.detail,
             ]

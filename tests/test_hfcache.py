@@ -14,7 +14,7 @@ import pytest
 
 from lecture2pdf import hfcache
 from lecture2pdf.config import Settings
-from lecture2pdf.llm import HFClient, LLMError, _HF_CACHE, make_client, supports_vision
+from lecture2pdf.llm import HFClient, LLMError, VLLMClient, _HF_CACHE, make_client, supports_vision
 
 
 @dataclass
@@ -99,11 +99,10 @@ def test_datasets_and_partial_downloads_are_skipped(monkeypatch):
 
 
 def test_asr_weights_are_not_offered_as_llm(monkeypatch):
-    """Whisper лежит в том же кэше, но в списке языковых моделей ему не место."""
+    """Parakeet лежит в том же кэше, но в списке языковых моделей ему не место."""
     patch_cache(
         monkeypatch,
         [
-            repo("mlx-community/whisper-large-v3-turbo", 1, LLM_FILES),
             repo("nvidia/parakeet-tdt-0.6b-v3", 1, VLM_FILES),
             repo("q/llm", 1, LLM_FILES),
         ],
@@ -125,6 +124,23 @@ def test_backend_selects_the_right_client():
     assert type(make_client(cfg)) is HFClient
 
 
+def test_vllm_backend_selects_http_client():
+    cfg = Settings(llm_backend="vllm", hf_model="google/gemma-4-31B-it")
+    assert type(make_client(cfg)) is VLLMClient
+    assert cfg.llm_model_id == "google/gemma-4-31B-it"
+
+
+def test_vllm_images_use_openai_data_urls(monkeypatch):
+    monkeypatch.setattr("lecture2pdf.llm.encode_image", lambda path, width: "jpeg-data")
+    client = VLLMClient(
+        Settings(llm_backend="vllm", hf_model="google/gemma-4-31B-it")
+    )
+    messages = [{"role": "user", "content": "опиши"}]
+    blocks = client._messages(messages, [Path("/tmp/slide.png")])[0]["content"]
+    assert blocks[0]["image_url"]["url"] == "data:image/jpeg;base64,jpeg-data"
+    assert blocks[1] == {"type": "text", "text": "опиши"}
+
+
 def test_other_llm_families_are_rejected():
     with pytest.raises(LLMError, match="поддерживаются только"):
         make_client(Settings(llm_backend="cuda", hf_model="some/other-model"))
@@ -136,10 +152,18 @@ def test_model_id_follows_the_backend():
 
 
 def test_quantisation_is_part_of_the_cache_key():
-    """4-битные веса отвечают иначе, чем bf16 — старый конспект переиспользовать нельзя."""
-    base = Settings(llm_backend="cuda", hf_model="a/b", hf_load_4bit=True)
-    other = Settings(llm_backend="cuda", hf_model="a/b", hf_load_4bit=False)
-    assert base.llm_key() != other.llm_key()
+    """INT4, INT8 и bf16 не должны переиспользовать ответы друг друга."""
+    int4 = Settings(llm_backend="cuda", hf_model="a/b", hf_load_4bit=True)
+    int8 = Settings(
+        llm_backend="cuda", hf_model="a/b", hf_load_4bit=False, hf_load_8bit=True
+    )
+    bf16 = Settings(llm_backend="cuda", hf_model="a/b", hf_load_4bit=False)
+    assert {int4.hf_quantization, int8.hf_quantization, bf16.hf_quantization} == {
+        "int4",
+        "int8",
+        "bf16",
+    }
+    assert len({int4.llm_key(), int8.llm_key(), bf16.llm_key()}) == 3
 
 
 def test_check_without_model_explains_how_to_download():
@@ -162,8 +186,8 @@ def test_images_go_into_the_last_user_message():
 def test_text_requests_reuse_an_already_loaded_vision_model():
     cfg = Settings(llm_backend="cuda", hf_model="a/b", hf_load_4bit=True)
     client = HFClient(cfg)
-    vision_key = "vlm::a/b::True"
-    text_key = "lm::a/b::True"
+    vision_key = "vlm::a/b::int4"
+    text_key = "lm::a/b::int4"
     loaded = (object(), object())
     _HF_CACHE[vision_key] = loaded
     _HF_CACHE.pop(text_key, None)

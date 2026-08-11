@@ -2,7 +2,7 @@
 
 Разделение намеренное:
 
-* **язык речи** — почти без ограничений, Whisper понимает десятки языков;
+* **язык речи** — один из 25 европейских языков Parakeet;
 * **язык документа** — только те, для которых есть подписи разделов и, главное,
   чем их напечатать. DejaVu и штатные шрифты LaTeX закрывают латиницу,
   кириллицу и греческий; иероглифы набрать нечем, поэтому CJK здесь нет —
@@ -23,7 +23,7 @@ class Language:
 
 
 # --------------------------------------------------------------------------- #
-# Язык речи (вход Whisper)
+# Каталог языков для речи и документов
 # --------------------------------------------------------------------------- #
 SPEECH_LANGUAGES: tuple[Language, ...] = (
     Language("ru", "Русский", "Russian", "russian"),
@@ -70,13 +70,15 @@ DOCUMENT_CODES = (
     "ru", "en", "uk", "de", "fr", "es", "it", "pt", "pl", "cs", "nl", "tr",
 )
 
-# Parakeet TDT 0.6B v3 обучен на 25 европейских языках — для остальных
-# (японский, китайский, арабский, иврит, хинди…) он не годится вообще
+# Parakeet TDT 0.6B v3 обучен на 25 европейских языках.
 PARAKEET_CODES = frozenset(
     {
         "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu",
         "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
     }
+)
+PARAKEET_LANGUAGES = tuple(
+    language for language in SPEECH_LANGUAGES if language.code in PARAKEET_CODES
 )
 
 BY_CODE = {lang.code: lang for lang in SPEECH_LANGUAGES}

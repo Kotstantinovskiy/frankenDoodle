@@ -21,7 +21,6 @@ log = logging.getLogger("lecture2pdf.hfcache")
 
 # Веса ASR и прочего, что не является языковой моделью, в списке только мешают
 IGNORED_MARKERS = (
-    "whisper",
     "parakeet",
     "wav2vec",
     "silero",
@@ -56,7 +55,7 @@ def list_cached_models() -> list[CachedModel]:
     """Скачанные языковые модели, крупные сверху."""
     try:
         from huggingface_hub import scan_cache_dir
-    except ImportError:  # pragma: no cover — huggingface_hub тянется вместе с whisper
+    except ImportError:  # pragma: no cover — без Hub-клиента список недоступен
         return []
 
     try:

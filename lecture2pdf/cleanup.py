@@ -13,12 +13,6 @@
 2. **Лектор — правдой.** Человек движется, поэтому в большинстве соседних
    кадров закрытый им кусок доски открыт. Попиксельная медиана по широкому
    окну времени подставляет туда настоящие пиксели из записи.
-3. **Лектор — дорисовкой.** Остаётся полупрозрачный след там, где медиана не
-   набрала большинства. Только его и закрашиваем — маской, посчитанной по
-   времени (см. `median_patch`), а не по цвету.
-
-Шаг 3 по умолчанию выключен: дорисованная доска выглядит убедительно и при
-этом может содержать формулу, которой никто не писал.
 
 Кадры, с которых лектора убрать не удалось, возвращаются наружу отдельным
 списком: сверка слайдов не должна выбирать их представителем группы.
@@ -33,10 +27,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 from .config import Settings
-from .imageedit import Box, blend_mask, make_editor
 from .llm import LLMClient
 from .media import grab_frame
 from .models import Slide
@@ -48,6 +41,7 @@ log = logging.getLogger("lecture2pdf.cleanup")
 # Насколько кадр должен измениться внутри рамки с лектором, чтобы считать, что
 # медиана его действительно убрала, а не просто размазала.
 MOVED_ENOUGH = 0.12
+Box = tuple[int, int, int, int]
 
 
 @dataclass
@@ -235,73 +229,12 @@ def median_patch(
     return float(changed.mean())
 
 
-def ghost_mask(ghost: Path, cfg: Settings, box: Box, out: Path) -> Path | None:
-    """Проверяет и расширяет маску следа, посчитанную `median_patch`.
-
-    Раньше здесь было цветовое правило: «лектор насыщенный и не в тон доски».
-    Оно было выведено на одной зелёной доске и на другие не переносится —
-    белая доска почти нейтральна, а цветной маркер на ней насыщеннее одежды.
-    Замер на пяти записях показал и то, что правило почти никогда не
-    доходило до дела: до дорисовки добирались 8 кадров из 155.
-
-    Теперь маска приходит из времени, а не из цвета, и здесь остаётся только
-    санитарная проверка: если «следом» оказалась половина рамки, значит
-    посчиталось не то, и трогать кадр не нужно.
-    """
-    try:
-        with Image.open(ghost) as img:
-            mask = np.asarray(img.convert("L")) > 127
-    except (OSError, ValueError):
-        return None
-    if not mask.any():
-        return None
-
-    left, top, right, bottom = box
-    area = max(1, (right - left) * (bottom - top))
-    share = mask.sum() / area
-    if share > cfg.person_mask_limit or mask.mean() > cfg.person_mask_frame:
-        log.info(
-            "след занял %.0f%% рамки (%.0f%% кадра) на %s — не дорисовываю",
-            100 * share, 100 * mask.mean(), ghost.name,
-        )
-        return None
-
-    holes = Image.fromarray((mask * 255).astype(np.uint8))
-    # расширяем: по краю следа всегда остаётся кайма полупрозрачных пикселей
-    holes = holes.filter(ImageFilter.MaxFilter(9))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    holes.save(out)
-    log.debug("след лектора на %s: %.2f%% кадра", ghost.name, 100 * mask.mean())
-    return out
-
-
-def inpaint_person(
-    image: Path, box: Box, cfg: Settings, editor, cache_dir: Path, ghost: Path
-) -> bool:
-    """Закрашивает след лектора моделью. True, если картинка изменилась.
-
-    Модель правит весь кадр, поэтому берём из её ответа только маску следа.
-    Нет маски — нет и дорисовки: без неё пришлось бы вклеивать прямоугольник
-    целиком, вместе с тем, что медиана уже успела вернуть.
-    """
-    mask = ghost_mask(ghost, cfg, box, cache_dir / f"mask_{image.stem}.png")
-    if mask is None:
-        return False
-    painted = cache_dir / f"inpaint_{image.stem}.png"
-    drawn = editor.edit(image, painted)
-    done = bool(drawn) and blend_mask(image, drawn, mask)
-    mask.unlink(missing_ok=True)
-    painted.unlink(missing_ok=True)
-    return done
-
-
 def clean_slide(
     slide: Slide,
     video: Path,
     client: LLMClient,
     cfg: Settings,
     cache_dir: Path,
-    editor=None,
 ) -> dict:
     """Чистит картинку одного слайда на месте. Возвращает, что удалось сделать."""
     image = Path(slide.image)
@@ -344,7 +277,6 @@ def clean_slide(
     with Image.open(image) as img:
         pixels = to_pixels(person, img.width, img.height)
 
-    ghost = cache_dir / f"ghost_{image.stem}.png"
     moved = median_patch(
         video,
         slide.start + 0.5 * max(0.0, slide.end - slide.start),
@@ -355,37 +287,10 @@ def clean_slide(
         count=cfg.clean_samples,
         crop=board if report["cropped"] else None,
         max_width=cfg.slide_max_width,
-        ghost_out=ghost,
     )
     report["moved"] = moved
-    report["ghost"] = ghost_share(ghost)
-
-    # Дорисовка идёт по следу, а не по «медиана не справилась». Раньше она
-    # запускалась ровно там, где помочь не может: если лектор простоял всё
-    # окно, следа нет — есть непрозрачный человек, и отличить его от доски
-    # нечем. А там, где медиана сработала наполовину, остаётся полупрозрачная
-    # клякса — вот её и закрашиваем.
-    if editor is not None and report["ghost"] > 0:
-        try:
-            if inpaint_person(image, pixels, cfg, editor, cache_dir, ghost):
-                report["person"] = "дорисован"
-                ghost.unlink(missing_ok=True)
-                return report
-        except Exception as exc:  # noqa: BLE001 — дорисовка не повод падать
-            log.warning("дорисовка не удалась на слайде %d: %s", slide.index, exc)
-
-    ghost.unlink(missing_ok=True)
     report["person"] = "медиана" if moved >= MOVED_ENOUGH else "остался"
     return report
-
-
-def ghost_share(ghost: Path) -> float:
-    """Доля кадра, где медиане верить нельзя."""
-    try:
-        with Image.open(ghost) as img:
-            return float((np.asarray(img.convert("L")) > 127).mean())
-    except (OSError, ValueError):
-        return 0.0
 
 
 def stage_copies(slides: list[Slide], out_dir: Path) -> None:
@@ -440,30 +345,42 @@ def clean_slides(
     убрать не удалось: сверка слайдов не должна выбирать их представителем.
     """
     ensure_dir(cache_dir)
-    editor = make_editor(cfg)
-    if editor is not None:
-        note = editor.check()
-        if not note.startswith("OK"):
-            log.warning("дорисовка недоступна: %s", note)
-            editor = None
+    def clean_one(slide: Slide):
+        try:
+            return slide, clean_slide(slide, video, client, cfg, cache_dir), None
+        except Exception as exc:  # noqa: BLE001 — один кадр не повод ронять прогон
+            return slide, None, exc
+
+    workers = max(1, min(int(cfg.llm_concurrency), len(slides)))
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        log.info("чистка %d кадров в %d параллельных потоках", len(slides), workers)
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="slide-clean")
+        reports = pool.map(clean_one, slides)
+    else:
+        pool = None
+        reports = map(clean_one, slides)
 
     cropped = 0
     removed = 0
     occluded: set[int] = set()
-    for i, slide in enumerate(slides, 1):
+    for i, (slide, report, error) in enumerate(reports, 1):
         if progress:
             progress(i / max(1, len(slides)), f"чистка кадров {i}/{len(slides)}")
-        try:
-            report = clean_slide(slide, video, client, cfg, cache_dir, editor)
-        except Exception as exc:  # noqa: BLE001 — один кадр не повод ронять прогон
-            log.warning("не смог почистить слайд %d: %s", slide.index, exc)
+        if error is not None:
+            log.warning("не смог почистить слайд %d: %s", slide.index, error)
             continue
+        assert report is not None
         cropped += bool(report["cropped"])
-        removed += report["person"] in ("медиана", "дорисован")
+        removed += report["person"] == "медиана"
         if report["person"] == "остался":
             occluded.add(slide.index)
-        if report["cropped"] or report["person"] in ("медиана", "дорисован"):
+        if report["cropped"] or report["person"] == "медиана":
             refresh_slide(slide, cfg)
+
+    if pool is not None:
+        pool.shutdown()
 
     log.info(
         "чистка: обрезано %d, лектор убран на %d, остался на %d",
@@ -476,11 +393,6 @@ def clean_slides(
     if occluded:
         warnings.append(
             f"На {len(occluded)} кадрах лектор закрывает доску и стоял там всё время — "
-            "подставить настоящие пиксели неоткуда. "
-            + (
-                "Дорисовка не справилась."
-                if cfg.inpaint_backend != "none"
-                else "Можно включить дорисовку генеративной моделью в настройках."
-            )
+            "подставить настоящие пиксели неоткуда; кадры оставлены как есть."
         )
     return warnings, occluded

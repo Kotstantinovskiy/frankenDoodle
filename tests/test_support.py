@@ -37,9 +37,9 @@ def test_other_llm_families_are_not_supported(model_id):
 
 @pytest.mark.parametrize(
     ("backend", "family"),
-    [("parakeet", "parakeet"), ("mlx", "whisper"), ("faster-whisper", "whisper")],
+    [("parakeet", "parakeet")],
 )
-def test_only_whisper_and_parakeet_asr_are_supported(backend, family):
+def test_only_parakeet_asr_is_supported(backend, family):
     assert asr_family(backend) == family
     assert require_supported_asr(backend) == family
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from .. import languages
 from ..config import Settings
 from ..models import LectureDoc
+from ..slide_placement import normalize_slide_markers
 from ..utils import fmt_ts, which
 from .markdown_ast import (
     Block,
@@ -26,6 +27,7 @@ from .markdown_ast import (
     Paragraph as MdParagraph,
     Rule,
     Run,
+    SlideBlock,
     TableBlock,
     parse_inline,
     parse_markdown,
@@ -193,13 +195,12 @@ class LatexRenderer:
             f"{{\\color{{muted}} {self.t('duration')}: "
             f"{esc(languages.format_duration(self.doc.duration, self.cfg.doc_language))}\\par}}\n"
             "\\vfill\n"
-            f"{{\\small\\color{{muted}} ASR: {esc(self.cfg.asr_model_id)}\\\\ "
-            f"LLM: {esc(self.cfg.llm_model_id)}\\par}}\n"
             "\\end{titlepage}"
         )
 
     def _sections(self) -> str:
         out = []
+        used_slides: set[int] = set()
         for section in self.doc.sections:
             # заголовок, слайд и первые строки текста должны начинаться вместе,
             # иначе раздел открывается картинкой в подвале страницы
@@ -215,48 +216,31 @@ class LatexRenderer:
                     "{\\small\\color{muted} %s\\,--\\,%s\\par}"
                     % (fmt_ts(section.start, True), fmt_ts(section.end, True))
                 )
-            if self.cfg.include_slides_in_pdf:
-                slides = [
-                    self.doc.slide_by_index(i) for i in section.slide_indices
-                ]
-                slides = [s for s in slides if s and Path(s.image).exists()]
-                if slides:
-                    out.append(self._figures(slides))
-            out.append(self._markdown(section.body_md))
+            section_slides = [
+                slide
+                for index in section.slide_indices
+                if index not in used_slides and (slide := self.doc.slide_by_index(index))
+            ]
+            used_slides.update(slide.index for slide in section_slides)
+            body = normalize_slide_markers(section.body_md, section_slides, section.title)
+            if not self.cfg.include_slides_in_pdf:
+                body = normalize_slide_markers(body, [], section.title)
+            out.append(self._markdown(body))
         return "\n\n".join(out)
 
-    def _caption(self, slide) -> str:
-        # Без таймкодов: у раздела уже есть свой интервал в заголовке, а три
-        # момента показа под каждой картинкой — шум, который читать незачем.
-        return esc(self.t("slide") + " " + str(slide.index))
-
-    def _figures(self, slides: list) -> str:
-        """Слайды в ряд по два: стопкой они занимают всю страницу и выдавливают текст."""
-        if len(slides) == 1:
-            path = self.images.get(slides[0].index, Path(slides[0].image).as_posix())
-            return (
-                "\\begin{center}\n"
-                "\\includegraphics[width=0.70\\linewidth,height=0.26\\textheight,"
-                f"keepaspectratio]{{{path}}}\\\\\n"
-                f"{{\\small\\color{{muted}} {self._caption(slides[0])}}}\n"
-                "\\end{center}"
-            )
-
-        cells = []
-        for slide in slides:
-            path = self.images.get(slide.index, Path(slide.image).as_posix())
-            cells.append(
-                "\\begin{minipage}[t]{0.48\\linewidth}\\centering\n"
-                "\\includegraphics[width=\\linewidth,height=0.20\\textheight,"
-                f"keepaspectratio]{{{path}}}\\\\\n"
-                f"{{\\scriptsize\\color{{muted}} {self._caption(slide)}}}\n"
-                "\\end{minipage}"
-            )
-
-        rows = [
-            "\\hfill".join(cells[i : i + 2]) for i in range(0, len(cells), 2)
-        ]
-        return "\\begin{center}\n" + "\\\\[0.6em]\n".join(rows) + "\n\\end{center}"
+    def _figure(self, index: int, caption: str) -> str:
+        slide = self.doc.slide_by_index(index)
+        if not slide or not Path(slide.image).exists():
+            return ""
+        path = self.images.get(index, Path(slide.image).as_posix())
+        return (
+            "\\Needspace{0.34\\textheight}\n"
+            "\\begin{center}\n"
+            "\\includegraphics[width=0.78\\linewidth,height=0.30\\textheight,"
+            f"keepaspectratio]{{{path}}}\\\\\n"
+            f"{{\\small\\color{{muted}} {esc(caption)}}}\n"
+            "\\end{center}"
+        )
 
     def _back_matter(self) -> str:
         out = []
@@ -268,13 +252,6 @@ class LatexRenderer:
                 # термин тоже разметка: в нём попадаются формулы
                 out.append(f"  \\item[{{{self._inline(term)}}}] {self._inline(definition)}")
             out.append("\\end{description}")
-        if self.doc.key_formulas:
-            out.append("\\section*{%s}" % self.t("formulas"))
-            out.append(
-                "\\addcontentsline{toc}{section}{%s}" % self.t("formulas")
-            )
-            for latex in self.doc.key_formulas:
-                out.append(self._display_math(latex))
         return "\n".join(out)
 
     # ---- markdown -> latex ----
@@ -313,6 +290,8 @@ class LatexRenderer:
             return f"\\begin{{Verbatim}}[fontsize=\\small]\n{block.text}\n\\end{{Verbatim}}"
         if isinstance(block, MathBlock):
             return self._display_math(block.latex)
+        if isinstance(block, SlideBlock):
+            return self._figure(block.index, block.caption)
         if isinstance(block, TableBlock):
             return self._table(block)
         if isinstance(block, Rule):

@@ -69,7 +69,7 @@ def probe(path: Path) -> MediaInfo:
 def extract_audio(
     video: Path, out_wav: Path, duration: float = 0.0, progress: Progress | None = None
 ) -> Path:
-    """16 кГц моно PCM — то, что хочет whisper."""
+    """16 кГц моно PCM для Parakeet."""
     require_ffmpeg()
     ensure_dir(out_wav.parent)
     cmd = [
