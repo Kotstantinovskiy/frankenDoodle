@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from lecture2pdf.config import Settings
-from lecture2pdf.models import LectureDoc, Section, Slide
+from frankendoodle.core.config import Settings
+from frankendoodle.core.models import LectureDoc, Section, Slide
 
 BODY_1 = r"""Рассмотрим последовательность частичных сумм ряда. Если предел
 существует, ряд называется **сходящимся**, иначе — *расходящимся*.
@@ -113,7 +113,6 @@ def doc(slide_image: Path) -> LectureDoc:
                 index=1,
                 image=str(slide_image),
                 occurrences=[(0.0, 1830.0), (5400.0, 5600.0)],
-                ocr_text="Числовые ряды. Критерий сходимости",
                 phash="abcd",
             )
         ],

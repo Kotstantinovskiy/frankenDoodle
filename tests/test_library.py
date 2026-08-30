@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from lecture2pdf import library
-from lecture2pdf.config import Settings
-from lecture2pdf.models import LectureDoc, Section
+from frankendoodle.core import library
+from frankendoodle.core.config import Settings
+from frankendoodle.core.models import LectureDoc, Section
 
 
 def make_run(
@@ -137,7 +137,7 @@ def test_delete_run_refuses_paths_outside_the_work_root(tmp_path: Path):
 
 def test_delete_run_takes_the_uploaded_copy_with_it(tmp_path: Path):
     """Загруженное видео — наша же копия, без неё «удалить» не освобождает диск."""
-    from lecture2pdf.utils import file_fingerprint
+    from frankendoodle.core.utils import file_fingerprint
 
     upload = tmp_path / "uploads" / "lecture.mp4"
     upload.parent.mkdir(parents=True)

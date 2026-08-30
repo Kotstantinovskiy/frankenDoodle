@@ -2,7 +2,7 @@
 
 import pytest
 
-from lecture2pdf.support import (
+from frankendoodle.core.support import (
     asr_family,
     llm_family,
     require_supported_asr,

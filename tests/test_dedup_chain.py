@@ -4,18 +4,19 @@ from pathlib import Path
 
 from PIL import Image
 
-from lecture2pdf.config import Settings
-from lecture2pdf.dedup_llm import (
+from frankendoodle.core.config import Settings
+from frankendoodle.ai.dedup_llm import (
     chain_windows,
     compose_sheet,
     deduplicate_with_llm,
     merge_slides,
     parse_groups,
+    parse_review,
 )
-from lecture2pdf.models import Slide
+from frankendoodle.core.models import Slide
 
 
-def make_slides(tmp_path: Path, count: int, texts: list[str] | None = None) -> list[Slide]:
+def make_slides(tmp_path: Path, count: int) -> list[Slide]:
     slides = []
     for i in range(1, count + 1):
         path = tmp_path / f"s{i}.png"
@@ -25,7 +26,7 @@ def make_slides(tmp_path: Path, count: int, texts: list[str] | None = None) -> l
                 index=i,
                 image=str(path),
                 occurrences=[((i - 1) * 10.0, i * 10.0)],
-                ocr_text=(texts[i - 1] if texts else "текст" * i),
+                captured_at=i * 10.0 - 1.0,
                 phash=f"{i:040x}",
             )
         )
@@ -102,6 +103,14 @@ def test_garbage_answer_keeps_every_frame():
     assert parse_groups("не знаю", 3) == [([1], 1), ([2], 2), ([3], 3)]
 
 
+def test_review_discards_only_explicit_non_material_frames():
+    groups, discarded = parse_review(
+        '{"discard": [2], "groups": [{"same": [1, 3], "keep": 3}]}', 3
+    )
+    assert discarded == {2}
+    assert groups == [([1, 3], 3)]
+
+
 def test_keep_outside_the_group_falls_back_to_the_last():
     assert parse_groups('{"groups": [{"same": [1, 2], "keep": 7}]}', 2) == [([1, 2], 2)]
 
@@ -130,9 +139,8 @@ def test_single_frame_tail_is_not_asked_about_alone(tmp_path: Path):
 # --------------------------------------------------------------------------- #
 # Склейка
 # --------------------------------------------------------------------------- #
-def test_model_choice_wins_over_ocr_length(tmp_path: Path):
-    """Самый полный кадр выбирает модель: на доске OCR длиннее там, где грязнее."""
-    slides = make_slides(tmp_path, 2, texts=["много шумного текста" * 5, "чисто"])
+def test_model_choice_selects_the_most_complete_frame(tmp_path: Path):
+    slides = make_slides(tmp_path, 2)
     second_image = slides[1].image
     merged = merge_slides(slides, {(1, 2)}, preferred={2})
     assert len(merged) == 1
@@ -140,10 +148,11 @@ def test_model_choice_wins_over_ocr_length(tmp_path: Path):
     assert merged[0].occurrences == [(0.0, 10.0), (10.0, 20.0)]
 
 
-def test_without_a_hint_the_longer_ocr_wins(tmp_path: Path):
-    slides = make_slides(tmp_path, 2, texts=["длинный текст тут", "ко"])
+def test_without_a_hint_the_later_frame_wins(tmp_path: Path):
+    slides = make_slides(tmp_path, 2)
+    second_image = slides[1].image
     merged = merge_slides(slides, {(1, 2)})
-    assert merged[0].ocr_text == "длинный текст тут"
+    assert merged[0].image == second_image
 
 
 # --------------------------------------------------------------------------- #
@@ -172,6 +181,54 @@ def test_chain_asks_once_per_window(tmp_path: Path):
     deduplicate_with_llm(slides, client, cfg, tmp_path / "cache")
     assert len(client.calls) == 2  # семь кадров — два окна, а не шесть пар
     assert all(len(call["images"]) == 1 for call in client.calls)
+
+
+def test_chain_discards_a_frame_without_teaching_material(tmp_path: Path):
+    slides = make_slides(tmp_path, 3)
+    kept_images = [slides[0].image, slides[2].image]
+    client = FakeClient(
+        ['{"discard": [2], "groups": [{"same": [1], "keep": 1}, '
+         '{"same": [3], "keep": 3}]}']
+    )
+
+    reviewed = deduplicate_with_llm(slides, client, Settings(), tmp_path / "cache")
+
+    assert [slide.image for slide in reviewed] == kept_images
+    assert [slide.index for slide in reviewed] == [1, 2]
+
+
+def test_overlap_keeps_a_frame_when_discard_votes_disagree(tmp_path: Path):
+    slides = make_slides(tmp_path, 5)
+    shared_image = slides[2].image
+    client = FakeClient(
+        [
+            '{"discard": [3], "groups": [{"same": [1], "keep": 1}, '
+            '{"same": [2], "keep": 2}]}',
+            '{"discard": [], "groups": [{"same": [1], "keep": 1}, '
+            '{"same": [2], "keep": 2}, {"same": [3], "keep": 3}]}',
+        ]
+    )
+
+    reviewed = deduplicate_with_llm(
+        slides, client, Settings(llm_dedup_window=3), tmp_path / "cache"
+    )
+
+    assert shared_image in [slide.image for slide in reviewed]
+
+
+def test_filter_still_runs_when_duplicate_merging_is_disabled(tmp_path: Path):
+    slides = make_slides(tmp_path, 3)
+    client = FakeClient(
+        ['{"discard": [3], "groups": [{"same": [1, 2], "keep": 2}]}']
+    )
+
+    reviewed = deduplicate_with_llm(
+        slides, client, Settings(llm_dedup=False), tmp_path / "cache"
+    )
+
+    assert len(reviewed) == 2
+    assert reviewed[0].occurrences == [(0.0, 10.0)]
+    assert reviewed[1].occurrences == [(10.0, 20.0)]
 
 
 def test_chain_answer_is_cached(tmp_path: Path):
@@ -218,9 +275,8 @@ def test_single_slide_is_returned_untouched(tmp_path: Path):
 
 
 def test_preferred_frame_wins_even_when_it_is_the_group_root(tmp_path: Path):
-    """Раньше выбор представителя зависел от порядка обхода: если модель назвала
-    первый кадр группы, длинный OCR второго всё равно перебивал её ответ."""
-    slides = make_slides(tmp_path, 3, texts=["коротко", "очень длинный шумный текст", "средне"])
+    """Выбор представителя не должен зависеть от порядка обхода группы."""
+    slides = make_slides(tmp_path, 3)
     first_image = slides[0].image
     merged = merge_slides(slides, {(1, 2), (2, 3)}, preferred={1})
     assert len(merged) == 1

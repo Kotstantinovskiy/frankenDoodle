@@ -6,8 +6,9 @@ from dataclasses import dataclass
 
 import pytest
 
-from lecture2pdf import languages, transcribe
-from lecture2pdf.config import DEFAULT_PARAKEET, Settings
+from frankendoodle.ai import transcribe
+from frankendoodle.core import languages
+from frankendoodle.core.config import DEFAULT_PARAKEET, Settings
 
 
 def test_parakeet_is_the_default():
@@ -71,7 +72,7 @@ def test_sentences_become_segments(monkeypatch):
 # --------------------------------------------------------------------------- #
 def test_mlx_repo_is_swapped_for_the_torch_path():
     """mlx-порт transformers не откроет — нужны исходные веса NVIDIA."""
-    from lecture2pdf.transcribe import parakeet_repo
+    from frankendoodle.ai.transcribe import parakeet_repo
 
     assert parakeet_repo("mlx-community/parakeet-tdt-0.6b-v3") == "nvidia/parakeet-tdt-0.6b-v3"
     assert parakeet_repo("nvidia/parakeet-tdt-0.6b-v3") == "nvidia/parakeet-tdt-0.6b-v3"
@@ -88,7 +89,7 @@ def test_batch_size_does_not_invalidate_identical_asr_cache():
 
 
 def test_timestamps_are_grouped_into_sentences():
-    from lecture2pdf.transcribe import _segments_from_timestamps
+    from frankendoodle.ai.transcribe import _segments_from_timestamps
 
     tokens = [
         {"text": "Привет", "start": 0.0, "end": 0.5},
@@ -103,13 +104,13 @@ def test_timestamps_are_grouped_into_sentences():
 
 
 def test_tuple_timestamps_are_also_understood():
-    from lecture2pdf.transcribe import _segments_from_timestamps
+    from frankendoodle.ai.transcribe import _segments_from_timestamps
 
     segments = _segments_from_timestamps([("Раз.", 0.0, 0.4), ("Два.", 0.4, 0.9)], "")
     assert len(segments) == 2
 
 
 def test_unparsable_timestamps_give_nothing_rather_than_garbage():
-    from lecture2pdf.transcribe import _segments_from_timestamps
+    from frankendoodle.ai.transcribe import _segments_from_timestamps
 
     assert _segments_from_timestamps([{"text": "х"}, None, 42], "") == []

@@ -1,11 +1,14 @@
 .DS_Store
+.venv/
 .venv-vllm/
+.pytest_cache/
 
 data/**
 runs/**
 pdf_results/**
+experiments/**
 
 __pycache__/**
-lecture2pdf/__pycache__/**
+frankendoodle/__pycache__/**
 */__pycache__/**
 **/__pycache__/**

@@ -2,13 +2,15 @@
 
 ## Project Structure & Module Organization
 
-`lecture2pdf/` contains the Python package. The main workflow is coordinated by
-`pipeline.py`; media extraction, slide processing, ASR, LLM summarization, and
-rendering are split across focused modules such as `media.py`, `slides.py`,
-`transcribe.py`, `summarize.py`, and `render/`. Localized Jinja prompts live under
-`lecture2pdf/prompts/<language>/`. The Streamlit entry point is `app.py`, while the
-CLI is exposed from `lecture2pdf/cli.py`. Tests mirror package behavior in `tests/`.
-Use `scripts/` for reproducible batch jobs, not reusable application logic.
+`frankendoodle/` contains the Python package. The main workflow is coordinated by
+`pipeline.py`. Shared configuration, models, and helpers live in `core/`; model
+inference, ASR, prompting, and summarization live in `ai/`; frame extraction, OCR,
+cleanup, and slide detection live in `video/`; document output lives in `render/`.
+Localized Jinja prompts stay under `frankendoodle/prompts/<language>/`. The
+Streamlit entry point is `app.py`, while the CLI is exposed from
+`frankendoodle/cli.py`. Tests mirror package behavior in `tests/`. Use the grouped
+`scripts/batch/`, `scripts/benchmarks/`, and `scripts/vllm/` directories for
+reproducible operations, not reusable application logic.
 
 Do not commit generated media or model artifacts from `data/`, `runs/`,
 `pdf_results/`, caches, or `.venv/`.
@@ -19,10 +21,10 @@ Do not commit generated media or model artifacts from `data/`, `runs/`,
 - `uv sync --extra cuda` adds NVIDIA inference support; use other optional extras
   only for the backend being tested.
 - `uv run streamlit run app.py` starts the local web interface.
-- `uv run lecture2pdf path/to/lecture.mp4 --detail detailed --out output/` runs the
+- `uv run frankenDoodle path/to/lecture.mp4 --detail detailed --out output/` runs the
   CLI pipeline for one lecture.
 - `uv run pytest -q` runs the complete test suite.
-- `uv run python -m compileall -q lecture2pdf scripts` provides a quick syntax
+- `uv run python -m compileall -q frankendoodle scripts` provides a quick syntax
   check before longer GPU-backed validation.
 
 ## Coding Style & Naming Conventions

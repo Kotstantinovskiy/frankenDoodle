@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from lecture2pdf.models import Slide
-from lecture2pdf.slide_placement import normalize_slide_markers, parse_slide_marker
+from frankendoodle.core.models import Slide
+from frankendoodle.render.slide_placement import normalize_slide_markers, parse_slide_marker
 
 
-def make_slide(index: int, text: str) -> Slide:
-    return Slide(index=index, image=f"/tmp/{index}.png", ocr_text=text)
+def make_slide(index: int, _text: str = "") -> Slide:
+    return Slide(index=index, image=f"/tmp/{index}.png")
 
 
 def test_normalization_keeps_llm_position_and_caption():

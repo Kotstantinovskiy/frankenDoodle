@@ -16,7 +16,8 @@ pytest.importorskip("streamlit.testing.v1")
 from streamlit.runtime.scriptrunner_utils.exceptions import StopException  # noqa: E402
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-from lecture2pdf import library, pipeline  # noqa: E402
+from frankendoodle import pipeline  # noqa: E402
+from frankendoodle.core import library  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = f"""

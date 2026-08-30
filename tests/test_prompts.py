@@ -3,8 +3,8 @@ from __future__ import annotations
 import pytest
 from jinja2 import UndefinedError
 
-from lecture2pdf import languages
-from lecture2pdf.prompting import Prompts, available_languages, prompt_version
+from frankendoodle.core import languages
+from frankendoodle.ai.prompting import Prompts, available_languages, prompt_version
 
 TEMPLATES = ("section.system", "section.user", "reduce.system", "reduce.user", "merge.system")
 
@@ -15,10 +15,9 @@ SECTION_CONTEXT = dict(
     end="0:18:30",
     slide_kind="vision",
     slide_refs=[
-        {"index": 7, "image_number": 1, "ocr_text": "Признак Даламбера"},
-        {"index": 9, "image_number": 2, "ocr_text": "Интегральный признак"},
+        {"index": 7, "image_number": 1},
+        {"index": 9, "image_number": 2},
     ],
-    ocr_text="Признак Даламбера",
     transcript="речь лектора",
 )
 
@@ -81,7 +80,7 @@ def test_slide_kind_switches_the_note():
     vision = prompts.render("section.user", **{**SECTION_CONTEXT, "slide_kind": "vision"})
     none = prompts.render(
         "section.user",
-        **{**SECTION_CONTEXT, "slide_kind": "none", "slide_refs": [], "ocr_text": ""},
+        **{**SECTION_CONTEXT, "slide_kind": "none", "slide_refs": []},
     )
     assert "изображения слайдов" in vision
     assert "Слайда для этого фрагмента нет" in none

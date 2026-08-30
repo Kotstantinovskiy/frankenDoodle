@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
+from PIL import Image
 
-from lecture2pdf import content
-from lecture2pdf.config import Settings
-from lecture2pdf.slides import find_erasures, ink, periodic_runs, rolling_median
+from frankendoodle.video import content, slides
+from frankendoodle.core.config import Settings
+from frankendoodle.core.models import MediaInfo
+from frankendoodle.video.slides import find_erasures, ink, periodic_runs, rolling_median
 
 
 def board_small(lines: int, person_at: int | None = None) -> np.ndarray:
@@ -77,6 +81,52 @@ def test_board_mode_survives_a_recording_without_erasures():
     assert periodic_runs(times, smalls, cfg, interval=20.0)
 
 
+def test_board_capture_keeps_the_raw_anchor_for_one_cleanup_pass(tmp_path: Path, monkeypatch):
+    """Извлечение сохраняет опорный кадр; SAM и медиана работают только в clean."""
+    small = board_small(4)
+    run = slides.Run(0.0, 10.0, 0, small, 5.0, [(0.0, 10.0)])
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        slides,
+        "sample_video",
+        lambda *_a, **_k: ([0.0, 2.0], [0, 0], [small, small], [small, small]),
+    )
+    monkeypatch.setattr(slides, "live_video_mask", lambda *_a, **_k: None)
+    monkeypatch.setattr(slides, "periodic_runs", lambda *_a, **_k: [run])
+    monkeypatch.setattr(slides, "filter_and_merge", lambda runs, *_a, **_k: runs)
+    monkeypatch.setattr(slides, "deduplicate", lambda runs, *_a, **_k: runs)
+    monkeypatch.setattr(
+        slides,
+        "crop_borders",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("после SAM/для доски старая обрезка не вызывается")
+        ),
+    )
+
+    def save_frame(_video, _time, output, _max_width=1600):
+        events.append("anchor")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (200, 120), (240, 240, 235)).save(output)
+        return output
+
+    monkeypatch.setattr(slides, "grab_frame", save_frame)
+
+    cfg = Settings(
+        person_removal=True,
+        crop_borders=True,
+        stabilise_camera=False,
+    )
+    info = MediaInfo("v.mp4", 10.0, 200, 120, 25.0, False, True)
+    result = slides.extract_slides(
+        Path("v.mp4"), info, cfg, tmp_path / "slides", mode="board"
+    )
+
+    assert len(result) == 1
+    assert events == ["anchor"]
+    assert result[0].captured_at == 5.0
+
+
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize(
     "answer, expected",
@@ -116,7 +166,7 @@ def panned(small: np.ndarray, shift: int) -> np.ndarray:
 
 def test_column_profile_ignores_the_lecturer():
     """Профиль по всему кадру меряет перемещение человека, а не камеры."""
-    from lecture2pdf.slides import column_profile, horizontal_shift
+    from frankendoodle.video.slides import column_profile, horizontal_shift
 
     board = np.full((180, 320), 240.0, dtype=np.float32)
     board[10:40, 30:300] = 40.0  # написанное вверху
@@ -129,7 +179,7 @@ def test_column_profile_ignores_the_lecturer():
 
 
 def test_static_flags_mark_the_pan():
-    from lecture2pdf.slides import static_flags
+    from frankendoodle.video.slides import static_flags
 
     base = np.linspace(0, 255, 64, dtype=np.float32)
     profiles = [base, base, base, np.roll(base, 12), np.roll(base, 12)]
@@ -138,7 +188,7 @@ def test_static_flags_mark_the_pan():
 
 
 def test_snap_moves_a_pick_to_a_still_moment():
-    from lecture2pdf.slides import snap_to_static
+    from frankendoodle.video.slides import snap_to_static
 
     flags = [True, False, False, False, True, True]
     assert snap_to_static(2, flags, radius=2) == 0 or snap_to_static(2, flags, radius=2) == 4
@@ -147,14 +197,14 @@ def test_snap_moves_a_pick_to_a_still_moment():
 
 
 def test_snap_gives_up_gracefully():
-    from lecture2pdf.slides import snap_to_static
+    from frankendoodle.video.slides import snap_to_static
 
     assert snap_to_static(1, [False, False, False], radius=1) == 1
 
 
 def test_grid_size_does_not_depend_on_camera_behaviour():
     """Раньше группировка по участкам неподвижности давала сотни огрызков."""
-    from lecture2pdf.slides import periodic_runs
+    from frankendoodle.video.slides import periodic_runs
 
     cfg = Settings(sample_fps=0.5, person_removal=False)
     times = [i * 2.0 for i in range(300)]  # 10 минут

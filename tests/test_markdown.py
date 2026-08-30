@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from lecture2pdf.render.markdown_ast import (
+from frankendoodle.render.markdown_ast import (
     CodeBlock,
     Heading,
     ListBlock,

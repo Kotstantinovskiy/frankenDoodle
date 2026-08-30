@@ -1,4 +1,4 @@
-"""Streamlit-интерфейс к lecture2pdf.
+"""Streamlit-интерфейс к frankenDoodle.
 
     uv run streamlit run app.py
 """
@@ -14,24 +14,25 @@ from pathlib import Path
 
 import streamlit as st
 
-from lecture2pdf import hfcache, languages, library
-from lecture2pdf.config import (
+from frankendoodle.ai import hfcache
+from frankendoodle.core import languages, library
+from frankendoodle.core.config import (
     DEFAULT_MLX_MODEL,
     DEFAULT_OLLAMA_MODEL,
     Settings,
 )
-from lecture2pdf.llm import LLMError, OllamaClient
-from lecture2pdf.support import is_supported_llm, support_lines
+from frankendoodle.ai.llm import LLMError, OllamaClient
+from frankendoodle.core.support import is_supported_llm, support_lines
 from streamlit.runtime.scriptrunner_utils.exceptions import RerunException, StopException
-from lecture2pdf.pipeline import STAGES, run_pipeline, work_dir_for
-from lecture2pdf.transcribe import parakeet_runtime as asr_runtime
-from lecture2pdf.render import latex_out
-from lecture2pdf.utils import fmt_duration, fmt_ts
+from frankendoodle.pipeline import STAGES, run_pipeline, work_dir_for
+from frankendoodle.ai.transcribe import parakeet_runtime as asr_runtime
+from frankendoodle.render import latex_out
+from frankendoodle.core.utils import fmt_duration, fmt_ts
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-st.set_page_config(page_title="lecture2pdf", page_icon="🎓", layout="wide")
+st.set_page_config(page_title="frankenDoodle", page_icon="🎓", layout="wide")
 
 # доля общего прогресса на каждый этап — иначе бар прыгает
 STAGE_WEIGHTS = {
@@ -91,7 +92,7 @@ BACKEND_CAPTIONS = {
     "mlx": (
         "Только Apple Silicon. На MoE-моделях 30–70B в 4 битах даёт прирост к "
         "Ollama; на моделях до 8B разница почти незаметна. Картинки требуют "
-        "`uv sync --extra mlx-vision`, иначе слайды пойдут только текстом."
+        "`uv sync --extra mlx-vision`; без него обработка видеоряда не запускается."
     ),
     "cuda": (
         "Только NVIDIA. Нужен, когда весов нет в реестре Ollama, требуется своя "
@@ -146,7 +147,7 @@ def ollama_models(host: str) -> list[str]:
 
 def sidebar() -> Settings:
     cfg = Settings()
-    st.sidebar.title("🎓 lecture2pdf")
+    st.sidebar.title("🎓 frankenDoodle")
 
     with st.sidebar.expander("Модель конспекта", expanded=True):
         st.info("\n".join(support_lines()))
@@ -186,8 +187,10 @@ def sidebar() -> Settings:
 
         else:
             cached = hfcache.list_cached_models()
-            supported = [model for model in cached if model.supported]
-            unsupported = [model for model in cached if not model.supported]
+            supported = [
+                model for model in cached if model.supported and model.multimodal
+            ]
+            unsupported = [model for model in cached if model not in supported]
             if supported:
                 options = [m.repo_id for m in supported]
                 sizes = {m.repo_id: m for m in supported}
@@ -197,21 +200,15 @@ def sidebar() -> Settings:
                     format_func=lambda repo: f"{repo} · {sizes[repo].size_gb:.0f} ГБ",
                     key="hf_model",
                 )
-                # проверяем сами веса, а не галочку ниже: она ещё не отрисована
-                if not sizes[cfg.hf_model].multimodal:
-                    st.warning(
-                        "У этих весов нет процессора изображений — слайды пойдут "
-                        "текстом (OCR), даже если галочка ниже включена."
-                    )
             else:
                 st.warning(
-                    "В кэше Hugging Face нет поддерживаемых моделей. "
+                    "В кэше Hugging Face нет поддерживаемых мультимодальных моделей. "
                     "Скачайте и обновите страницу:\n\n"
                     "`uv run hf download Qwen/Qwen3.6-35B-A3B`"
                 )
             if unsupported:
                 st.caption(
-                    "Не поддерживаются и недоступны для выбора: "
+                    "Не мультимодальны или не поддерживаются: "
                     + ", ".join(model.repo_id for model in unsupported)
                 )
             if cfg.llm_backend == "cuda":
@@ -234,11 +231,7 @@ def sidebar() -> Settings:
                 cfg.llm_concurrency = st.slider("Параллельных разделов", 1, 8, 4)
             st.caption(f"Кэш: `{hfcache.cache_root()}`")
 
-        cfg.use_vision = st.checkbox(
-            "Показывать модели слайды картинкой", value=True,
-            help="Gemma 4 и Qwen 3.6 мультимодальны: по картинке они читают формулы и графики "
-                 "заметно лучше, чем по OCR.",
-        )
+        st.caption("Слайды всегда передаются мультимодальной модели картинками.")
         cfg.thinking = st.checkbox(
             "Режим рассуждений", value=False,
             help="Качество чуть выше, время — в 2–4 раза больше. На трёхчасовой лекции это часы.",
@@ -316,7 +309,7 @@ def sidebar() -> Settings:
             st.caption(
                 f"Промпт для «{languages.native_name(cfg.doc_language)}» — английский "
                 f"шаблон с указанием языка ответа. Родной промпт добавляется папкой "
-                f"`lecture2pdf/prompts/{cfg.doc_language}/`."
+                f"`frankendoodle/prompts/{cfg.doc_language}/`."
             )
 
     with st.sidebar.expander("Слайды", expanded=False):
@@ -338,7 +331,9 @@ def sidebar() -> Settings:
             )
             cfg.person_removal = st.checkbox(
                 "Убирать лектора с кадра", value=True,
-                help="Медиана по соседним кадрам: человек движется, доска за ним — нет.",
+                help="SAM 2 выделяет лектора на соседних кадрах; его пиксели не "
+                     "участвуют в медиане, поэтому человек исчезает, даже если долго "
+                     "стоял на одном месте.",
             )
         elif cfg.capture_mode == "screencast":
             cfg.screencast_interval = st.slider(
@@ -369,10 +364,10 @@ def sidebar() -> Settings:
                  "находятся автоматически по частоте изменений и исключаются из сравнения.",
         )
         cfg.llm_dedup = st.checkbox(
-            "Сверять слайды моделью", value=True,
-            help="Дополнительный проход: кадры показываются модели с вопросом, что "
-                 "из этого одно и то же. Ловит хвост, который не берут пиксельные "
-                 "метрики. Добавляет несколько минут.",
+            "Объединять дубли моделью", value=True,
+            help="Цепочная мультимодальная проверка выполняется всегда и убирает "
+                 "говорящую голову, заставки и пустые кадры. Эта галочка дополнительно "
+                 "объединяет кадры одного слайда и выбирает самый полный.",
         )
         if cfg.llm_dedup:
             cfg.llm_dedup_window = st.slider(
@@ -386,29 +381,51 @@ def sidebar() -> Settings:
             cfg.llm_dedup_cols = 1 if cfg.llm_dedup_window <= 2 else 2
 
         st.divider()
-        cfg.clean_slides = st.checkbox(
-            "Чистить кадры", value=False,
-            help="Обрезать кадр до доски или экрана и убрать с него лектора. "
-                 "Заметно помогает на съёмке аудитории, где полкадра — стены и парты. "
-                 "Стоит одного вызова модели на кадр плюс работа с видео.",
-        )
-        if cfg.clean_slides:
-            cfg.clean_crop = st.checkbox(
-                "Обрезать до доски", value=True,
-                help="Модель называет прямоугольник доски, обрезка обычная — "
-                     "ни один пиксель не дорисовывается.",
+        if cfg.capture_mode == "board":
+            cfg.clean_slides = False
+            st.caption(
+                "Доска очищается автоматически одним проходом: исходный кадр "
+                "сохраняется, медиана меняет только SAM-маску лектора, затем SAM "
+                "обрезает изображение по краям доски."
             )
-            cfg.clean_person = st.checkbox(
-                "Убирать лектора", value=True,
-                help="Человек движется, поэтому в соседних кадрах закрытый им кусок "
-                     "доски открыт: туда подставляются настоящие пиксели из записи.",
+        else:
+            cfg.clean_slides = st.checkbox(
+                "Чистить кадры", value=False,
+                help="Обрезать кадр до доски или экрана и убрать с него лектора. "
+                     "Заметно помогает на съёмке аудитории, где полкадра — стены и парты. "
+                     "Стоит одного вызова модели на кадр плюс работа с видео.",
+            )
+            if cfg.clean_slides:
+                cfg.clean_crop = st.checkbox(
+                    "Обрезать до доски", value=True,
+                    help="Модель называет грубую рамку, а после удаления лектора SAM 2 "
+                         "находит точный контур доски или экрана. Обрезка обычная — "
+                         "ни один пиксель не дорисовывается.",
+                )
+                cfg.clean_person = st.checkbox(
+                    "Убирать лектора", value=True,
+                    help="SAM 2 ведёт точную маску человека по соседним кадрам. Медиана "
+                         "считается только по открытым пикселям доски.",
+                )
+        if (
+            cfg.capture_mode == "board"
+            or (cfg.clean_slides and (cfg.clean_person or cfg.clean_crop))
+        ):
+            cfg.sam_device = device_picker(
+                "Видеокарта для SAM 2",
+                "sam_device",
+                "SAM 2.1 tiny занимает меньше 1 ГБ VRAM. Выберите отдельную карту, "
+                "если LLM уже заняла другую.",
+            )
+            st.caption(
+                "SAM 2 сначала строит и ведёт маску лектора по окну медианы, "
+                "а затем на очищенном кадре выделяет точный край доски или экрана."
             )
         cfg.max_slides_per_section = st.slider("Слайдов на раздел", 1, 6, 3)
         cfg.max_slides = st.number_input("Максимум слайдов", 10, 800, 250, 10)
-        cfg.use_ocr = st.checkbox("OCR слайдов", value=True)
-        cfg.drop_textless_slides = st.checkbox(
-            "Отбрасывать кадры без текста", value=True,
-            help="Убирает говорящую голову и заставки. Если презентация — сплошные схемы, снимите.",
+        st.caption(
+            "В той же цепочной сверке модель отбрасывает говорящую голову, заставки "
+            "и пустые кадры; схемы и доски без текста сохраняются."
         )
 
     with st.sidebar.expander("PDF", expanded=False):

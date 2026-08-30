@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 
-from lecture2pdf import hfcache
-from lecture2pdf.config import Settings
-from lecture2pdf.llm import HFClient, LLMError, VLLMClient, _HF_CACHE, make_client, supports_vision
+from frankendoodle.ai import hfcache
+from frankendoodle.core.config import Settings
+from frankendoodle.ai.llm import HFClient, LLMError, VLLMClient, _HF_CACHE, make_client, supports_vision
 
 
 @dataclass
@@ -131,7 +131,7 @@ def test_vllm_backend_selects_http_client():
 
 
 def test_vllm_images_use_openai_data_urls(monkeypatch):
-    monkeypatch.setattr("lecture2pdf.llm.encode_image", lambda path, width: "jpeg-data")
+    monkeypatch.setattr("frankendoodle.ai.llm.encode_image", lambda path, width: "jpeg-data")
     client = VLLMClient(
         Settings(llm_backend="vllm", hf_model="google/gemma-4-31B-it")
     )
@@ -200,6 +200,6 @@ def test_text_requests_reuse_an_already_loaded_vision_model():
 
 
 def test_vision_support_needs_transformers(monkeypatch):
-    cfg = Settings(llm_backend="cuda", use_vision=True)
+    cfg = Settings(llm_backend="cuda")
     monkeypatch.setitem(__import__("sys").modules, "transformers", None)
     assert supports_vision(cfg) is False

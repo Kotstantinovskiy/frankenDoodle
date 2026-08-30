@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from lecture2pdf.render import latex_out, markdown_out, mathimg
-from lecture2pdf.render.pdf_reportlab import ReportLabRenderer, render_pdf
+from frankendoodle.render import latex_out, markdown_out, mathimg
+from frankendoodle.render.pdf_reportlab import ReportLabRenderer, render_pdf
 
 
 def test_math_renders_common_lecture_formulas(tmp_path: Path):
@@ -21,8 +21,33 @@ def test_math_renders_common_lecture_formulas(tmp_path: Path):
         assert image.path.exists() and image.width > 0
 
 
-def test_unsupported_environment_degrades_instead_of_crashing(tmp_path: Path):
-    assert mathimg.render(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", tmp_path) is None
+@pytest.mark.parametrize("environment", ["matrix", "pmatrix", "bmatrix", "vmatrix", "Bmatrix"])
+def test_matrix_environments_render(tmp_path: Path, environment: str):
+    image = mathimg.render(
+        rf"A = \begin{{{environment}}} a & b \\ c & d \end{{{environment}}}",
+        tmp_path,
+    )
+    assert image is not None
+    assert image.path.exists() and image.width > 0 and image.height > 0
+
+
+def test_multiple_matrices_render_as_one_formula(tmp_path: Path):
+    image = mathimg.render(
+        r"\begin{pmatrix} x \\ y \end{pmatrix} = "
+        r"\begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix} "
+        r"\begin{pmatrix} u \\ v \end{pmatrix}",
+        tmp_path,
+    )
+    assert image is not None
+    assert image.path.exists() and image.width > image.height
+
+
+def test_inline_matrix_uses_image_instead_of_literal_latex(tmp_path: Path):
+    from frankendoodle.render.pdf_reportlab import _inline_math
+
+    markup = _inline_math(r"v = \begin{pmatrix} x \\ y \end{pmatrix}", tmp_path, 10.5)
+    assert markup.startswith("<img ")
+    assert "begin" not in markup
 
 
 def test_aligned_is_split_into_lines(tmp_path: Path):
