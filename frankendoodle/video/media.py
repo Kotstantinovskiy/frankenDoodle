@@ -94,7 +94,11 @@ def extract_audio(
         "pipe:1",
         str(out_wav),
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # stderr пишем во временный файл, а не в пайп: читать его мы можем только
+    # после stdout, а до тех пор ошибки декодера переполнят буфер и подвесят
+    # ffmpeg вместе с нами
+    errors = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True)
     try:
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -107,8 +111,11 @@ def extract_audio(
     finally:
         proc.wait()
     if proc.returncode != 0:
-        err = (proc.stderr.read() if proc.stderr else "") or ""
+        errors.seek(0)
+        err = errors.read().decode("utf-8", "replace")
+        errors.close()
         raise RuntimeError(f"ffmpeg не смог извлечь звук:\n{err[-1500:]}")
+    errors.close()
     if progress:
         progress(1.0, "звук извлечён")
     return out_wav

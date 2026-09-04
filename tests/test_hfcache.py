@@ -166,6 +166,38 @@ def test_quantisation_is_part_of_the_cache_key():
     assert len({int4.llm_key(), int8.llm_key(), bf16.llm_key()}) == 3
 
 
+def test_generation_failure_surfaces_instead_of_hanging():
+    """Раньше исключение оставалось в потоке, а чтение стримера ждало вечно.
+
+    Стример без токенов и без `end()` блокируется на очереди без таймаута,
+    поэтому нехватка VRAM подвешивала весь пайплайн без единой строки в логе.
+    """
+    import threading
+    from types import SimpleNamespace
+
+    class ExplodingModel:
+        def generate(self, **kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+    handler = SimpleNamespace(tokenizer=SimpleNamespace(decode=lambda *a, **k: ""))
+    client = HFClient(Settings(llm_backend="cuda", hf_model="a/b"))
+    outcome: dict = {}
+
+    def call() -> None:
+        try:
+            client._generate(ExplodingModel(), handler, {}, 16, None)
+        except BaseException as exc:  # noqa: BLE001 — ровно это и проверяем
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(timeout=30)
+
+    assert not worker.is_alive(), "чтение стримера повисло после ошибки генерации"
+    assert isinstance(outcome.get("error"), LLMError)
+    assert "CUDA out of memory" in str(outcome["error"])
+
+
 def test_check_without_model_explains_how_to_download():
     with pytest.raises(LLMError, match="uv run hf download"):
         HFClient(Settings(llm_backend="cuda", hf_model="")).check()

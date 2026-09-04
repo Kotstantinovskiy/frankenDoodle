@@ -192,8 +192,21 @@ _FENCE = re.compile(r"^\s*```+\s*(\S*)\s*$")
 _TABLE_SEP = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
 
 
+def _display_delimiters_to_dollars(lines: list[str]) -> list[str]:
+    r"""`\[ … \]` -> `$$ … $$`, но не внутри code fence, где это просто текст."""
+    out: list[str] = []
+    in_fence = False
+    for line in lines:
+        if _FENCE.match(line):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        out.append(line if in_fence else line.replace("\\[", "$$").replace("\\]", "$$"))
+    return out
+
+
 def parse_markdown(text: str) -> list[Block]:
-    lines = (text or "").replace("\r\n", "\n").replace("\\[", "$$").replace("\\]", "$$").split("\n")
+    lines = _display_delimiters_to_dollars((text or "").replace("\r\n", "\n").split("\n"))
     blocks: list[Block] = []
     para: list[str] = []
     i = 0
@@ -245,9 +258,15 @@ def parse_markdown(text: str) -> list[Block]:
         if stripped.startswith("$$"):
             flush_para()
             rest = stripped[2:]
-            if rest.endswith("$$") and len(rest) > 2:
-                blocks.append(MathBlock(rest[:-2].strip()))
-                i += 1
+            latex, closing, tail = rest.partition("$$")
+            if closing:
+                if latex.strip():
+                    blocks.append(MathBlock(latex.strip()))
+                # хвост после закрывающего `$$` — обычный текст, а не формула
+                if tail.strip():
+                    lines[i : i + 1] = [tail.strip()]
+                else:
+                    i += 1
                 continue
             body = [rest] if rest else []
             i += 1

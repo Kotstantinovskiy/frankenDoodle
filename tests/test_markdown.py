@@ -36,6 +36,21 @@ def test_paren_math_form():
     assert [r.text for r in runs if r.math] == ["x^2"]
 
 
+def test_display_math_with_trailing_text_keeps_the_rest_of_the_document():
+    """Закрывающий `$$` посреди строки раньше «съедал» весь остаток конспекта."""
+    blocks = parse_markdown("$$x = y$$ откуда следует\n\nвторой абзац")
+    assert [type(b) for b in blocks] == [MathBlock, Paragraph, Paragraph]
+    assert blocks[0].latex == "x = y"
+    assert "откуда следует" in "".join(r.text for r in blocks[1].runs)
+    assert "второй абзац" in "".join(r.text for r in blocks[2].runs)
+
+
+def test_bracket_delimiters_inside_code_fence_stay_literal():
+    blocks = parse_markdown('```python\nvalue = r"\\["\n```\n')
+    assert [type(b) for b in blocks] == [CodeBlock]
+    assert blocks[0].text == 'value = r"\\["'
+
+
 def test_display_math_block_multiline():
     blocks = parse_markdown("текст\n\n$$\na = b \\\\\nc = d\n$$\n\nещё")
     kinds = [type(b) for b in blocks]

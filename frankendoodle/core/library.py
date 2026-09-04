@@ -13,7 +13,6 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import Settings
 from .models import LectureDoc, MediaInfo, Transcript
 from .utils import file_fingerprint, read_json
 
@@ -153,7 +152,7 @@ def delete_run(record: RunRecord, work_root: Path | str, *, with_source: bool = 
     return freed
 
 
-def load_result(record: RunRecord, cfg: Settings):
+def load_result(record: RunRecord):
     """Восстанавливает результат прогона, чтобы показать его тем же экраном."""
     from ..pipeline import PipelineResult
 

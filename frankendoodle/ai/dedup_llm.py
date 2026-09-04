@@ -137,11 +137,6 @@ def parse_review(answer: str, count: int) -> tuple[list[tuple[list[int], int]], 
     return sorted(groups, key=lambda g: g[0][0]), discarded
 
 
-def parse_groups(answer: str, count: int) -> list[tuple[list[int], int]]:
-    """Совместимая обёртка для разбора только групп."""
-    return parse_review(answer, count)[0]
-
-
 def chain_windows(slides: list[Slide], window: int) -> list[list[Slide]]:
     """Окна по `window` кадров с перекрытием в один.
 
@@ -176,7 +171,6 @@ def merge_slides(
     """
     preferred = preferred or set()
     occluded = occluded or set()
-    by_index = {s.index: s for s in slides}
     parent = {s.index: s.index for s in slides}
 
     def find(i: int) -> int:

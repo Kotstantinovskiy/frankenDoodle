@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from frankendoodle.core import library
-from frankendoodle.core.config import Settings
 from frankendoodle.core.models import LectureDoc, Section
 
 
@@ -87,7 +86,7 @@ def test_record_carries_what_the_list_shows(tmp_path: Path):
 def test_load_result_restores_document_and_transcript(tmp_path: Path):
     make_run(tmp_path, "lecture", "Лекция")
     record = library.list_runs(tmp_path)[0]
-    result = library.load_result(record, Settings(work_root=tmp_path))
+    result = library.load_result(record)
 
     assert result.doc.title == "Лекция"
     assert len(result.doc.sections) == 1
@@ -99,7 +98,7 @@ def test_load_result_restores_document_and_transcript(tmp_path: Path):
 def test_load_result_survives_missing_transcript(tmp_path: Path):
     work = make_run(tmp_path, "lecture", "Лекция")
     (work / "transcript_abc.json").unlink()
-    result = library.load_result(library.list_runs(tmp_path)[0], Settings())
+    result = library.load_result(library.list_runs(tmp_path)[0])
     assert result.transcript.segments == []
 
 

@@ -207,7 +207,7 @@ def read_wav_16k(path: Path):
     return audio, rate
 
 
-def _segments_from_timestamps(timestamps, text: str, offset: float = 0.0) -> list[Segment]:
+def _segments_from_timestamps(timestamps) -> list[Segment]:
     """Токены с таймкодами -> предложения.
 
     Форму `decoded_timestamps` transformers меняет от версии к версии, поэтому
@@ -232,18 +232,14 @@ def _segments_from_timestamps(timestamps, text: str, offset: float = 0.0) -> lis
 
     segments: list[Segment] = []
     buffer, start = "", items[0][0]
-    for token_start, token_end, token in items:
+    for _, token_end, token in items:
         buffer += token
         if token.strip().endswith((".", "!", "?", "…")):
             if buffer.strip():
-                segments.append(
-                    Segment(start=offset + start, end=offset + token_end, text=buffer.strip())
-                )
+                segments.append(Segment(start=start, end=token_end, text=buffer.strip()))
             buffer, start = "", token_end
     if buffer.strip():
-        segments.append(
-            Segment(start=offset + start, end=offset + items[-1][1], text=buffer.strip())
-        )
+        segments.append(Segment(start=start, end=items[-1][1], text=buffer.strip()))
     return segments
 
 
@@ -260,7 +256,7 @@ def _transcribe_parakeet_torch(wav: Path, cfg: Settings) -> tuple[list[Segment],
         text = text[0] if text else ""
     if stamps and isinstance(stamps[0], list):
         stamps = stamps[0]
-    segments = _segments_from_timestamps(stamps, text)
+    segments = _segments_from_timestamps(stamps)
     if not segments and str(text).strip():
         log.warning("parakeet: таймкоды не разобраны, кладу кусок одной репликой")
         segments = [Segment(start=0.0, end=len(audio) / rate, text=str(text).strip())]
@@ -291,16 +287,13 @@ def _transcribe_parakeet_torch_batch(
         texts = [texts]
     else:
         texts = list(texts)
-    if len(wavs) == 1 and timestamps and not isinstance(timestamps[0], list):
-        timestamp_groups = [timestamps]
-    else:
-        timestamp_groups = list(timestamps or [])
+    timestamp_groups = list(timestamps or [])
 
     results: list[tuple[list[Segment], str | None]] = []
     for i, audio in enumerate(audios):
         text = texts[i] if i < len(texts) else ""
         stamps = timestamp_groups[i] if i < len(timestamp_groups) else []
-        segments = _segments_from_timestamps(stamps, text)
+        segments = _segments_from_timestamps(stamps)
         if not segments and str(text).strip():
             # таймкоды не разобрались — отдаём кусок целиком; привязка к слайдам
             # станет грубее, но текст не теряется

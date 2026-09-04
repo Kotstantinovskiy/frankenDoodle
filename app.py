@@ -520,7 +520,7 @@ def show_library(cfg: Settings) -> None:
             with right:
                 if record.has_output:
                     if st.button("Открыть", key=f"open_{key}", width="stretch"):
-                        st.session_state["result"] = library.load_result(record, cfg)
+                        st.session_state["result"] = library.load_result(record)
                         st.rerun()
                 else:
                     st.caption("файлы не найдены")
@@ -721,7 +721,6 @@ def run(video: Path, cfg: Settings) -> None:
         f"движок PDF: {result.engine}"
     )
     st.session_state["result"] = result
-    st.session_state["cfg"] = cfg
 
 
 def show_result() -> None:

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 
 
 @dataclass
@@ -45,19 +44,6 @@ class Transcript:
     segments: list[Segment]
     language: str | None = None
 
-    @property
-    def text(self) -> str:
-        return " ".join(s.text.strip() for s in self.segments if s.text.strip())
-
-    def between(self, start: float, end: float) -> list[Segment]:
-        """Сегменты, середина которых попадает в [start, end)."""
-        out = []
-        for s in self.segments:
-            mid = (s.start + s.end) / 2
-            if start <= mid < end:
-                out.append(s)
-        return out
-
     def to_dict(self) -> dict:
         return {"language": self.language, "segments": [s.to_dict() for s in self.segments]}
 
@@ -86,10 +72,6 @@ class Slide:
     @property
     def end(self) -> float:
         return max(o[1] for o in self.occurrences) if self.occurrences else 0.0
-
-    @property
-    def screen_time(self) -> float:
-        return sum(e - s for s, e in self.occurrences)
 
     @property
     def frame_time(self) -> float:

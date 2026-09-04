@@ -10,7 +10,6 @@ from pathlib import Path
 
 DEFAULT_OLLAMA_MODEL = "qwen3.6:35b-a3b"
 DEFAULT_MLX_MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit"
-DEFAULT_HF_MODEL = "Qwen/Qwen3.6-35B-A3B"
 DEFAULT_PARAKEET = "mlx-community/parakeet-tdt-0.6b-v3"
 DEFAULT_PARAKEET_HF = "nvidia/parakeet-tdt-0.6b-v3"  # те же веса для transformers
 DEFAULT_SAM2 = "facebook/sam2.1-hiera-tiny"

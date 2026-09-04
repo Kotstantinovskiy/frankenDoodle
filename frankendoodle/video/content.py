@@ -17,7 +17,7 @@ from ..ai.llm import LLMClient
 from ..ai.prompting import Prompts, prompt_version
 from ..core.config import Settings
 from ..core.models import MediaInfo
-from ..core.utils import Progress, ensure_dir, read_json, text_key, write_json
+from ..core.utils import ensure_dir, read_json, text_key, write_json
 from .media import grab_frame
 
 log = logging.getLogger("frankenDoodle.content")
@@ -86,7 +86,6 @@ def detect_content_kind(
     cfg: Settings,
     client: LLMClient,
     cache_dir: Path,
-    progress: Progress | None = None,
 ) -> str:
     """Один вызов модели на сетку кадров -> вид записи."""
     ensure_dir(cache_dir)
@@ -122,6 +121,4 @@ def detect_content_kind(
     kind = parse_kind(answer)
     log.info("вид записи: %s (ответ модели: %r)", kind, answer.strip()[:20])
     write_json(cache_path, {"kind": kind, "answer": answer.strip()[:40]})
-    if progress:
-        progress(1.0, f"вид записи: {kind}")
     return kind

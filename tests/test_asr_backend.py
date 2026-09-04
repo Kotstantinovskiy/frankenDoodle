@@ -97,7 +97,7 @@ def test_timestamps_are_grouped_into_sentences():
         {"text": " Второе", "start": 1.2, "end": 1.6},
         {"text": " предложение.", "start": 1.6, "end": 2.4},
     ]
-    segments = _segments_from_timestamps(tokens, "")
+    segments = _segments_from_timestamps(tokens)
     assert [s.text for s in segments] == ["Привет мир.", "Второе предложение."]
     assert segments[0].start == 0.0 and segments[0].end == 1.0
     assert segments[1].end == 2.4
@@ -106,11 +106,11 @@ def test_timestamps_are_grouped_into_sentences():
 def test_tuple_timestamps_are_also_understood():
     from frankendoodle.ai.transcribe import _segments_from_timestamps
 
-    segments = _segments_from_timestamps([("Раз.", 0.0, 0.4), ("Два.", 0.4, 0.9)], "")
+    segments = _segments_from_timestamps([("Раз.", 0.0, 0.4), ("Два.", 0.4, 0.9)])
     assert len(segments) == 2
 
 
 def test_unparsable_timestamps_give_nothing_rather_than_garbage():
     from frankendoodle.ai.transcribe import _segments_from_timestamps
 
-    assert _segments_from_timestamps([{"text": "х"}, None, 42], "") == []
+    assert _segments_from_timestamps([{"text": "х"}, None, 42]) == []

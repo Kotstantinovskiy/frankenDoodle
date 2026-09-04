@@ -14,7 +14,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Callable, Iterable, Protocol
+from typing import Callable, Protocol
 
 import httpx
 
@@ -348,7 +348,6 @@ class MLXClient:
         text = result if isinstance(result, str) else getattr(result, "text", str(result))
         if on_token:
             on_token(text)
-        self.vision_ok = True
         return strip_thinking(text)
 
 
@@ -536,9 +535,20 @@ class HFClient:
             temperature=max(self.cfg.temperature, 1e-4),
             streamer=streamer,
         )
-        thread = threading.Thread(
-            target=lambda: torch.inference_mode()(model.generate)(**kwargs), daemon=True
-        )
+        failure: list[Exception] = []
+
+        def generate() -> None:
+            try:
+                with torch.inference_mode():
+                    model.generate(**kwargs)
+            except Exception as exc:  # noqa: BLE001 — пробрасываем в вызывающий поток
+                failure.append(exc)
+            finally:
+                # Без этого обрыв генерации (чаще всего нехватка VRAM) оставляет
+                # цикл ниже ждать следующий токен из очереди бесконечно.
+                streamer.end()
+
+        thread = threading.Thread(target=generate, daemon=True)
         thread.start()
 
         chunks: list[str] = []
@@ -547,6 +557,10 @@ class HFClient:
             if on_token:
                 on_token(piece)
         thread.join()
+        if failure:
+            raise LLMError(
+                f"Генерация на {self.cfg.hf_device} прервалась: {failure[0]}"
+            ) from failure[0]
         return strip_thinking("".join(chunks))
 
 
