@@ -20,10 +20,13 @@ import logging
 import re
 from pathlib import Path
 
+import numpy as np
+
 from ..core.config import Settings
 from ..core.models import Slide
 from ..core.utils import Progress, ensure_dir, file_fingerprint, read_json, text_key, write_json
 from .llm import LLMClient
+from ..video.slides import diff_frac
 from .prompting import Prompts, prompt_version
 
 log = logging.getLogger("frankenDoodle.dedup")
@@ -160,11 +163,56 @@ def chain_windows(slides: list[Slide], window: int) -> list[list[Slide]]:
     return out
 
 
+def frame_map(path: str):
+    """Карта яркости кадра — та же, на которой стоит детектор смены слайда."""
+    from PIL import Image
+
+    from ..video.slides import small_map
+
+    try:
+        with Image.open(path) as img:
+            return small_map(np.asarray(img.convert("L"), dtype=np.float32))
+    except (OSError, ValueError):
+        return None
+
+
+def split_drifted(members: list[Slide], limit: float) -> list[list[Slide]]:
+    """Режет группу там, где кадр ушёл слишком далеко от её начала.
+
+    Модель видит только окно из нескольких кадров, а окна перекрываются на
+    один кадр. На доске, которую дописывают непрерывно, каждая соседняя пара
+    честно выглядит «одним и тем же», и объединение по цепочке склеивает всю
+    лекцию: замер на 20 минутах у доски дал 37 кадров -> 2. Поэтому сравниваем
+    не с соседом, а с первым кадром группы — той же метрикой, на которой стоит
+    детектор смены слайда.
+    """
+    if limit <= 0 or len(members) < 2:
+        return [members]
+
+    out: list[list[Slide]] = [[members[0]]]
+    anchor = frame_map(members[0].image)
+    for member in members[1:]:
+        current = frame_map(member.image)
+        drifted = (
+            anchor is not None
+            and current is not None
+            and anchor.shape == current.shape
+            and diff_frac(anchor, current) > limit
+        )
+        if drifted:
+            out.append([member])
+            anchor = current
+        else:
+            out[-1].append(member)
+    return out
+
+
 def merge_slides(
     slides: list[Slide],
     same: set[tuple[int, int]],
     preferred: set[int] | None = None,
     occluded: set[int] | None = None,
+    drift_limit: float = 0.0,
 ) -> list[Slide]:
     """Схлопывает цепочки «тот же слайд» в один, объединяя интервалы показа.
 
@@ -193,11 +241,18 @@ def merge_slides(
     for slide in slides:
         groups.setdefault(find(slide.index), []).append(slide)
 
+    # Разрезаем разъехавшиеся группы и переносим «первый кадр подгруппы» в роль
+    # представителя: дальше по нему и собирается слайд.
+    pieces: dict[int, list[Slide]] = {}
+    for root, members in groups.items():
+        for chunk in split_drifted(members, drift_limit):
+            pieces[chunk[0].index] = chunk
+
     merged: list[Slide] = []
     for slide in slides:
-        if find(slide.index) != slide.index:
+        if slide.index not in pieces:
             continue
-        members = groups[slide.index]
+        members = pieces[slide.index]
         slide.occurrences = sorted({o for member in members for o in member.occurrences})
 
         # Самый полный кадр группы выбирает мультимодальная модель. Если окна
@@ -312,7 +367,7 @@ def deduplicate_with_llm(
         if votes == reviewed.get(index, 0)
     }
     useful = [slide for slide in slides if slide.index not in discarded]
-    merged = merge_slides(useful, same, preferred, occluded)
+    merged = merge_slides(useful, same, preferred, occluded, cfg.dedup_drift)
     log.info("цепочкой: %d слайдов (было %d), окон %d", len(merged), len(slides), len(windows))
     if progress:
         progress(1.0, f"осталось уникальных слайдов: {len(merged)}")

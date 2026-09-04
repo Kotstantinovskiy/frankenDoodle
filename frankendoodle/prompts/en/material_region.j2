@@ -4,11 +4,17 @@ room) next to a presentation or a computer screen.
 
 Find the pane with the **teaching material** — the one worth keeping in the notes:
 
-- Prepared slides or a screen with code always beat the camera view of the
-  lecturer: they hold the whole material, the camera only shows who is talking.
-- If the only material is a board the lecturer writes on, keep the board pane.
-- A pane with a talking person, the room, a splash screen or a logo is not
-  material — it gets removed.
+Material is anything carrying lecture content: slides, a code screen, a board
+with handwriting.  Not material: a talking person, the audience, an intro card,
+a logo, a blank wall.
+
+- Only a pane with **no** material may be dropped.  A talking head, the room or
+  an intro card — drop it.
+- If material appears on **two or more** panes (say slides on the right and a
+  board with formulas on the left that the lecturer writes on), return `null`:
+  cropping would lose half of the lecture.  Slides being prepared in advance
+  does not make a live board less important.
+- A board counts as material even with only a couple of lines or a sketch.
 
 Return the rectangle of the **whole pane** — edge to edge, including margins,
 empty space and the window frame, not just around the text: the content must

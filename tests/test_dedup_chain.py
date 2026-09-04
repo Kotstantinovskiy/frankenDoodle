@@ -294,3 +294,57 @@ def test_the_later_hint_wins_when_windows_overlap(tmp_path: Path):
     third_image = slides[2].image
     merged = merge_slides(slides, {(1, 2), (2, 3)}, preferred={2, 3})
     assert merged[0].image == third_image
+
+
+# --------------------------------------------------------------------------- #
+# Предохранитель против склейки всей лекции в один слайд
+# --------------------------------------------------------------------------- #
+def growing_board(tmp_path: Path, count: int) -> list[Slide]:
+    """Доска, которую дописывают: каждый кадр чуть отличается от предыдущего,
+    а первый и последний — уже совсем разные."""
+    import numpy as np
+
+    slides = []
+    for i in range(1, count + 1):
+        pixels = np.full((240, 400), 240, dtype=np.uint8)
+        pixels[: 8 * i, :] = 20  # написанного становится больше
+        path = tmp_path / f"g{i}.png"
+        Image.fromarray(pixels).save(path)
+        slides.append(
+            Slide(index=i, image=str(path), occurrences=[((i - 1) * 10.0, i * 10.0)],
+                  captured_at=i * 10.0, phash=f"{i:040x}")
+        )
+    return slides
+
+
+def test_chain_of_same_answers_does_not_swallow_the_whole_lecture(tmp_path: Path):
+    """Замер на 20 минутах у доски: модель на каждом окне отвечала «все четыре
+    одинаковые», окна перекрываются на кадр — и 37 кадров схлопывались в 2."""
+    slides = growing_board(tmp_path, 12)
+    same = {(s.index, t.index) for s, t in zip(slides, slides[1:])}
+
+    merged = merge_slides(slides, same, drift_limit=0.02)
+    assert len(merged) > 1
+    # интервалы никуда не делись
+    assert sum(len(s.occurrences) for s in merged) == 12
+
+
+def test_without_the_guard_everything_still_merges(tmp_path: Path):
+    """Порог 0 отключает предохранитель — прежнее поведение сохраняется."""
+    slides = growing_board(tmp_path, 12)
+    same = {(s.index, t.index) for s, t in zip(slides, slides[1:])}
+    assert len(merge_slides(slides, same, drift_limit=0.0)) == 1
+
+
+def test_identical_frames_still_collapse(tmp_path: Path):
+    """Предохранитель не должен мешать склеивать настоящие дубли."""
+    import numpy as np
+
+    slides = []
+    for i in range(1, 6):
+        path = tmp_path / f"d{i}.png"
+        Image.fromarray(np.full((240, 400), 240, dtype=np.uint8)).save(path)
+        slides.append(Slide(index=i, image=str(path), occurrences=[(i * 1.0, i + 1.0)],
+                            captured_at=float(i), phash="a" * 40))
+    same = {(s.index, t.index) for s, t in zip(slides, slides[1:])}
+    assert len(merge_slides(slides, same, drift_limit=0.02)) == 1
