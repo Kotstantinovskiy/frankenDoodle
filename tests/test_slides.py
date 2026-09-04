@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from lecture2pdf.config import Settings
-from lecture2pdf.slides import (
+from frankendoodle.core.config import Settings
+from frankendoodle.video.slides import (
     Run,
-    bg_uniformity,
     deduplicate,
     detect_runs,
     dhash,
@@ -109,14 +108,6 @@ def test_max_slides_cap_keeps_longest_and_preserves_order():
     unique = deduplicate(runs, cfg)
     assert len(unique) == 3
     assert unique == sorted(unique, key=lambda r: r.start)
-
-
-def test_bg_uniformity_separates_slide_from_camera():
-    slide = make_frame(3).astype(np.float32)
-    rng = np.random.default_rng(0)
-    camera = rng.integers(0, 255, size=(180, 320)).astype(np.float32)
-    assert bg_uniformity(slide) > 0.4
-    assert bg_uniformity(camera) < 0.25
 
 
 def test_slides_from_one_template_are_not_merged():
@@ -222,7 +213,7 @@ def test_crop_borders_removes_letterbox(tmp_path):
     """Запись экрана приезжает в чёрной рамке — она съедает место и токены."""
     from PIL import Image as PILImage
 
-    from lecture2pdf.slides import crop_borders
+    from frankendoodle.video.slides import crop_borders
 
     canvas = np.zeros((720, 1280), dtype=np.uint8)
     canvas[60:660, 240:1040] = 240  # белый слайд внутри чёрного кадра
@@ -240,7 +231,7 @@ def test_crop_borders_leaves_full_frame_slide_alone(tmp_path):
     """Слайд без полей трогать нечего."""
     from PIL import Image as PILImage
 
-    from lecture2pdf.slides import crop_borders
+    from frankendoodle.video.slides import crop_borders
 
     # градиент во весь кадр: однотонных полей нет вообще
     canvas = np.tile(np.linspace(0, 255, 1280, dtype=np.uint8), (720, 1))
@@ -253,7 +244,7 @@ def test_crop_borders_does_not_eat_the_slide(tmp_path):
     """Кадр почти целиком одного цвета не должен схлопнуться в точку."""
     from PIL import Image as PILImage
 
-    from lecture2pdf.slides import crop_borders
+    from frankendoodle.video.slides import crop_borders
 
     canvas = np.full((720, 1280), 250, dtype=np.uint8)
     canvas[350:360, 600:640] = 0  # единственное тёмное пятнышко
@@ -276,6 +267,6 @@ def test_frame_sampling_does_not_use_hardware_decoding():
     пересылка из памяти видеокарты стоит дороже самого декодирования."""
     import inspect
 
-    from lecture2pdf import media
+    from frankendoodle.video import media
 
     assert inspect.signature(media.iter_gray_frames).parameters["use_hwaccel"].default is False

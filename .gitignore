@@ -1,11 +1,15 @@
 .DS_Store
+.venv/
 .venv-vllm/
+.pytest_cache/
+__pycache__/
+*.egg-info/
+dist/
+build/
+.streamlit/secrets.toml
 
 data/**
 runs/**
 pdf_results/**
-
-__pycache__/**
-lecture2pdf/__pycache__/**
-*/__pycache__/**
-**/__pycache__/**
+experiments/**
+robotics_course_pdfs/**

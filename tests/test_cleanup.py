@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from lecture2pdf import cleanup, media
-from lecture2pdf.config import Settings
-from lecture2pdf.models import Slide
+from frankendoodle.video import cleanup, media
+from frankendoodle.core.config import Settings
+from frankendoodle.core.models import Slide
 
 BOARD = (245, 245, 240)
 INK = (20, 20, 20)
@@ -36,6 +36,17 @@ def fake_grabber(positions: list[int]):
         return out_png
 
     return grab
+
+
+def fixed_person_masks(frames, _anchor_index, _box, **_kwargs):
+    """Точная маска синего прямоугольника лектора в синтетических кадрах."""
+    return [np.all(frame == (40, 60, 90), axis=2) for frame in frames]
+
+
+@pytest.fixture(autouse=True)
+def sam_is_installed(monkeypatch):
+    """На машине разработки torch нет; маски всё равно подменяются в тестах."""
+    monkeypatch.setattr(cleanup.sam2_mask, "available", lambda: True)
 
 
 # --------------------------------------------------------------------------- #
@@ -97,15 +108,56 @@ def test_crop_of_the_whole_frame_changes_nothing(tmp_path: Path):
     assert image.read_bytes() == before
 
 
+def test_sam_crop_uses_the_exact_mask_bounds(tmp_path: Path, monkeypatch):
+    image = board_image(tmp_path / "slide.png")
+    mask = np.zeros((240, 400), dtype=bool)
+    mask[20:211, 30:371] = True
+
+    def segment(frame, box, **_kwargs):
+        assert frame.shape == (240, 400, 3)
+        assert box == (15, 10, 385, 225)
+        return mask
+
+    monkeypatch.setattr(cleanup.sam2_mask, "segment_object", segment)
+    assert cleanup.crop_to_sam_box(
+        image, (15, 10, 385, 225), Settings(clean_min_area=0.25)
+    )
+    with Image.open(image) as img:
+        # SAM edge plus the intentional two-pixel antialiasing margin.
+        assert img.size == (345, 195)
+
+
+def test_sam_crop_rejects_a_mask_that_loses_one_material_piece(
+    tmp_path: Path, monkeypatch
+):
+    image = board_image(tmp_path / "slide.png")
+    before = image.read_bytes()
+    # Грубая рамка накрывает две доски, а SAM выбрал только левую. Маска сама
+    # по себе большая и плотная, поэтому нужен отдельный контроль охвата рамки.
+    mask = np.zeros((240, 400), dtype=bool)
+    mask[20:220, 20:180] = True
+    monkeypatch.setattr(
+        cleanup.sam2_mask, "segment_object", lambda *_a, **_k: mask
+    )
+
+    assert not cleanup.crop_to_sam_box(
+        image, (10, 10, 390, 230), Settings(clean_min_area=0.25)
+    )
+    assert image.read_bytes() == before
+
+
 # --------------------------------------------------------------------------- #
 # Удаление лектора настоящими пикселями
 # --------------------------------------------------------------------------- #
 def test_moving_lecturer_is_replaced_by_the_real_board(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 90, 160, 230, 300]))
+    # При девяти сэмплах пятый кадр — опорный и совпадает с сохранённым PNG.
+    monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 90, 230, 300, 160]))
+    monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", fixed_person_masks)
     image = board_image(tmp_path / "slide.png", person_x=160)
 
     moved = cleanup.median_patch(
-        Path("video.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames"
+        Path("video.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames",
+        sam_model="fake/sam",
     )
     assert moved > cleanup.MOVED_ENOUGH
 
@@ -119,25 +171,31 @@ def test_moving_lecturer_is_replaced_by_the_real_board(tmp_path: Path, monkeypat
 def test_static_lecturer_is_reported_as_unresolved(tmp_path: Path, monkeypatch):
     """Простоял на месте всё окно — правды в записи нет, и это должно быть видно."""
     monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([160]))
+    monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", fixed_person_masks)
     image = board_image(tmp_path / "slide.png", person_x=160)
 
     moved = cleanup.median_patch(
-        Path("video.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames"
+        Path("video.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames",
+        sam_model="fake/sam",
     )
     assert moved < cleanup.MOVED_ENOUGH
 
 
 def test_patch_leaves_the_rest_of_the_board_alone(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 90, 300]))
+    monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 90, 230, 300, 160]))
+    monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", fixed_person_masks)
     image = board_image(tmp_path / "slide.png", person_x=160)
     before = np.asarray(Image.open(image)).copy()
 
     cleanup.median_patch(
-        Path("video.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames"
+        Path("video.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames",
+        sam_model="fake/sam",
     )
     after = np.asarray(Image.open(image))
     outside = np.s_[:, 250:]
     assert np.array_equal(before[outside], after[outside])
+    # Даже внутри грубой VLM-рамки пиксели вне SAM-силуэта не трогаются.
+    assert np.array_equal(before[70, 155], after[70, 155])
 
 
 # --------------------------------------------------------------------------- #
@@ -158,9 +216,11 @@ class FakeClient:
 
 def test_clean_slide_crops_and_removes(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 90, 160, 230, 300]))
+    monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", fixed_person_masks)
+    monkeypatch.setattr(cleanup, "crop_to_sam_box", lambda *_a, **_k: False)
     image = board_image(tmp_path / "slide.png", person_x=160)
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
-    cfg = Settings(clean_slides=True, use_ocr=False)
+    cfg = Settings(clean_slides=True)
     client = FakeClient('{"board": [0, 0, 1000, 850], "person": [375, 250, 550, 830]}')
 
     report = cleanup.clean_slide(slide, Path("v.mp4"), client, cfg, tmp_path / "cache")
@@ -170,11 +230,39 @@ def test_clean_slide_crops_and_removes(tmp_path: Path, monkeypatch):
         assert img.height == 204  # 240 * 0.85
 
 
+def test_clean_slide_removes_lecturer_before_sam_crop(tmp_path: Path, monkeypatch):
+    image = board_image(tmp_path / "slide.png", person_x=160)
+    slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
+    cfg = Settings(clean_slides=True)
+    client = FakeClient(
+        '{"board": [20, 20, 980, 900], "person": [375, 250, 550, 830]}'
+    )
+    events: list[str] = []
+
+    def remove(*_args, **_kwargs):
+        events.append("remove")
+        return 0.5
+
+    def crop(*_args, **_kwargs):
+        events.append("crop")
+        return True
+
+    monkeypatch.setattr(cleanup, "median_patch", remove)
+    monkeypatch.setattr(cleanup, "crop_to_sam_box", crop)
+
+    report = cleanup.clean_slide(
+        slide, Path("v.mp4"), client, cfg, tmp_path / "cache"
+    )
+
+    assert events == ["remove", "crop"]
+    assert report == {"cropped": True, "person": "медиана", "moved": 0.5}
+
+
 def test_regions_are_asked_once_per_image(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 300]))
     image = board_image(tmp_path / "slide.png")
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
-    cfg = Settings(clean_slides=True, use_ocr=False, clean_crop=False, clean_person=False)
+    cfg = Settings(clean_slides=True, clean_crop=False, clean_person=False)
     client = FakeClient('{"board": [0, 0, 1000, 1000], "person": null}')
 
     cleanup.clean_slide(slide, Path("v.mp4"), client, cfg, tmp_path / "cache")
@@ -187,9 +275,10 @@ def test_no_person_means_no_frame_reading(tmp_path: Path, monkeypatch):
         raise AssertionError("кадры читать незачем: лектора в кадре нет")
 
     monkeypatch.setattr(cleanup, "grab_frame", explode)
+    monkeypatch.setattr(cleanup, "crop_to_sam_box", lambda *_a, **_k: False)
     image = board_image(tmp_path / "slide.png")
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
-    cfg = Settings(clean_slides=True, use_ocr=False)
+    cfg = Settings(clean_slides=True)
     client = FakeClient('{"board": [0, 0, 1000, 1000], "person": null}')
 
     report = cleanup.clean_slide(slide, Path("v.mp4"), client, cfg, tmp_path / "cache")
@@ -200,7 +289,7 @@ def test_broken_answer_leaves_the_image_untouched(tmp_path: Path):
     image = board_image(tmp_path / "slide.png")
     before = image.read_bytes()
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
-    cfg = Settings(clean_slides=True, use_ocr=False)
+    cfg = Settings(clean_slides=True)
 
     report = cleanup.clean_slide(
         slide, Path("v.mp4"), FakeClient("не знаю"), cfg, tmp_path / "cache"
@@ -237,6 +326,10 @@ def test_cleaning_settings_have_their_own_cache_key():
     # чистка не должна сбрасывать расшифровку и конспекты
     assert plain.asr_key() == Settings(clean_slides=True).asr_key()
     assert plain.llm_key() == Settings(clean_slides=True).llm_key()
+    assert plain.clean_key() != Settings(sam_mask_dilation=15).clean_key()
+    # SAM и окно медианы работают только в чистке — съёмку слайдов не сбрасывают
+    assert plain.slides_key() == Settings(sam_model="other/sam").slides_key()
+    assert plain.slides_key() == Settings(clean_window=240.0).slides_key()
 
 
 def test_defaults_match_the_measured_window():
@@ -246,103 +339,73 @@ def test_defaults_match_the_measured_window():
     assert not cfg.clean_slides  # включается вручную: этап не бесплатный
 
 
-# --------------------------------------------------------------------------- #
-# Маска лектора
-# --------------------------------------------------------------------------- #
-def chalkboard(path: Path, size=(400, 240)) -> Path:
-    """Зелёная доска, белый мел, лектор в синей рубашке и с лицом."""
-    pixels = np.zeros((size[1], size[0], 3), dtype=np.uint8)
-    pixels[:, :] = (30, 90, 60)          # доска: зелёная, насыщенная
-    pixels[100:112, 20:380] = (240, 240, 235)  # мел: почти нейтральный
-    pixels[110:190, 160:200] = (90, 100, 190)  # рубашка: синяя
-    pixels[80:110, 165:195] = (200, 150, 120)  # лицо: оранжевое
-    Image.fromarray(pixels).save(path)
-    return path
-def test_mask_no_longer_depends_on_colour():
-    """Правило «лектор насыщенный и не в тон доски» было выведено на одной
-    зелёной доске и на белую не переносилось. Настроек цвета больше нет."""
-    fields = {f for f in vars(Settings()).keys()}
-    assert not {"person_saturation", "person_hue_shift"} & fields
-# --------------------------------------------------------------------------- #
-# Маска следа: из времени, а не из цвета
-# --------------------------------------------------------------------------- #
-def moving_grabber(positions, writing_from: int | None = None):
-    """Кадры окна.
-
-    `positions[i]` — где стоит лектор (None — его нет). Оттенок одежды на
-    каждом кадре свой: в записи он и не бывает постоянным, и именно из-за
-    этого медиана по пикселю, закрытому человеком большую часть окна, ложится
-    на случайный оттенок, ни с чем не совпадающий, — это и есть след.
-    """
-    calls = {"n": 0}
-
-    def grab(video, t, out_png, max_width=1600):
-        i = calls["n"]
-        calls["n"] += 1
-        out_png.parent.mkdir(parents=True, exist_ok=True)
-        pixels = np.zeros((240, 400, 3), dtype=np.uint8)
-        pixels[:, :] = BOARD
-        pixels[100:110, 20:380] = INK
-        if writing_from is not None and i >= writing_from:
-            pixels[140:150, 150:340] = INK  # дописали строку и не стёрли
-        x = positions[i % len(positions)]
-        if x is not None:
-            pixels[60:200, x : x + 60] = (60 + 12 * i, 90, 170 - 9 * i)
-        Image.fromarray(pixels).save(out_png)
-        return out_png
-
-    return grab
-
-
-def ghost_of(tmp_path: Path, monkeypatch, positions, writing_from=None, count=9):
-    monkeypatch.setattr(cleanup, "grab_frame", moving_grabber(positions, writing_from))
-    image = board_image(tmp_path / "slide.png", person_x=positions[0] or 160)
-    ghost = tmp_path / "ghost.png"
-    cleanup.median_patch(
-        Path("v.mp4"), 100.0, image, (0, 0, 400, 240), tmp_path / "frames",
-        count=count, ghost_out=ghost,
-    )
-    return np.asarray(Image.open(ghost)) > 127
-
-
-# лектор прошёл через кадр: каждый пиксель закрыт максимум в двух кадрах из девяти
-WALKING = [20, 90, 160, 230, 300, 20, 90, 230, 300]
-# простоял на месте большую часть окна: медиана ложится на оттенок одежды
-STANDING = [160, 160, 160, 160, 160, 160, 20, 300, 90]
-
-
-def test_walking_lecturer_leaves_almost_no_ghost(tmp_path: Path, monkeypatch):
-    """Прошёл через кадр — медиана взяла настоящую доску, верить ей можно."""
-    ghost = ghost_of(tmp_path, monkeypatch, WALKING)
-    assert ghost.mean() < 0.02
-
-
-def test_standing_lecturer_leaves_a_ghost(tmp_path: Path, monkeypatch):
-    """Закрывал пиксель большую часть окна — медиане там верить нельзя."""
-    ghost = ghost_of(tmp_path, monkeypatch, STANDING)
-    assert ghost[130, 190]        # там, где он стоял
-    assert not ghost[130, 20]     # свободная доска в маску не попала
-    assert not ghost[105, 60]     # и написанное тоже
-
-
-def test_writing_is_not_mistaken_for_a_ghost(tmp_path: Path, monkeypatch):
-    """Главная проверка переносимости: правило не знает ни про мел, ни про
-    маркер. Строка, дописанная посреди окна, — не след, её трогать нельзя."""
-    ghost = ghost_of(tmp_path, monkeypatch, STANDING, writing_from=4)
-    # столбцы 220–300 лектор не закрывал ни в одном кадре окна
-    assert not ghost[145, 250]
-    assert not ghost[145, 230]
-    assert ghost[130, 190]        # а лектор — след
-
-
 def test_occluded_frames_are_reported_for_dedup(tmp_path: Path, monkeypatch):
     """Кадры с неубранным лектором нужны сверке: она не должна их выбирать."""
     monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([160]))
+    monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", fixed_person_masks)
     image = board_image(tmp_path / "slide.png", person_x=160)
     slide = Slide(index=7, image=str(image), occurrences=[(0.0, 60.0)])
-    cfg = Settings(clean_slides=True, use_ocr=False)
+    cfg = Settings(clean_slides=True)
     client = FakeClient('{"board": [0, 0, 1000, 1000], "person": [350, 200, 570, 850]}')
 
     warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), client, cfg, tmp_path / "c")
     assert occluded == {7}
     assert warnings and "лектор закрывает доску" in warnings[0]
+
+
+def test_grab_frame_complains_when_ffmpeg_makes_no_file(tmp_path, monkeypatch):
+    """За концом потока ffmpeg выходит с нулём, не создав файла."""
+    from frankendoodle.video import media
+
+    monkeypatch.setattr(media, "require_ffmpeg", lambda: None)
+    monkeypatch.setattr(media, "run", lambda cmd, **kw: None)
+    with pytest.raises(RuntimeError):
+        media.grab_frame(tmp_path / "v.mp4", 9999.0, tmp_path / "out.png")
+
+
+def test_neighbour_frames_are_cropped_like_the_stored_one(tmp_path: Path, monkeypatch):
+    """После crop_borders соседние кадры режутся той же рамкой, а не сплющиваются."""
+    seen: list[tuple[int, int]] = []
+
+    def masks(frames, anchor_index, box, **_kwargs):
+        seen.extend(frame.shape[:2] for frame in frames)
+        return [np.zeros(frame.shape[:2], dtype=bool) for frame in frames]
+
+    def grab(video, t, out_png, max_width=1600):
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        board_image(out_png, 160, size=(1280, 720))  # полный кадр
+        return out_png
+
+    monkeypatch.setattr(cleanup, "grab_frame", grab)
+    monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", masks)
+    image = board_image(tmp_path / "slide.png", size=(800, 600))  # уже обрезанный
+
+    cleanup.median_patch(
+        Path("v.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames",
+        sam_model="fake/sam", crop=(240, 60, 1040, 660),
+    )
+    assert seen and all(shape == (600, 800) for shape in seen)
+
+
+def test_missing_sam_is_reported_honestly(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cleanup.sam2_mask, "available", lambda: False)
+
+    def explode(*a, **k):
+        raise AssertionError("без SAM кадры читать незачем")
+
+    monkeypatch.setattr(cleanup, "grab_frame", explode)
+    monkeypatch.setattr(cleanup, "crop_to_sam_box", lambda *_a, **_k: False)
+    image = board_image(tmp_path / "slide.png", person_x=160)
+    slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
+    cfg = Settings(clean_slides=True, clean_crop=False)
+    client = FakeClient('{"board": null, "person": [375, 250, 550, 830]}')
+
+    warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), client, cfg, tmp_path / "c")
+    assert occluded == {1}
+    assert len(warnings) == 1 and "SAM 2" in warnings[0] and "--extra sam" in warnings[0]
+
+
+def test_crop_box_survives_the_slide_cache_roundtrip():
+    slide = Slide(index=1, image="x.png", crop=(1, 2, 3, 4))
+    assert Slide.from_dict(slide.to_dict()).crop == (1, 2, 3, 4)
+    assert Slide.from_dict({"index": 1, "image": "x.png"}).crop is None

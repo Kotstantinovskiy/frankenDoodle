@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from lecture2pdf import languages
+from frankendoodle.core import languages
 
 
 def test_document_languages_are_a_subset_of_speech_languages():

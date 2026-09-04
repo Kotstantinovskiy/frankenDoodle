@@ -2,12 +2,7 @@
 
 import pytest
 
-from lecture2pdf.support import (
-    asr_family,
-    llm_family,
-    require_supported_asr,
-    require_supported_llm,
-)
+from frankendoodle.core.support import llm_family, require_supported_llm, support_lines
 
 
 @pytest.mark.parametrize(
@@ -35,15 +30,7 @@ def test_other_llm_families_are_not_supported(model_id):
         require_supported_llm(model_id)
 
 
-@pytest.mark.parametrize(
-    ("backend", "family"),
-    [("parakeet", "parakeet")],
-)
-def test_only_parakeet_asr_is_supported(backend, family):
-    assert asr_family(backend) == family
-    assert require_supported_asr(backend) == family
-
-
-def test_unknown_asr_is_rejected():
-    with pytest.raises(ValueError, match="не поддерживается"):
-        require_supported_asr("wav2vec")
+def test_support_lines_name_both_families_and_parakeet():
+    lines = support_lines()
+    assert any("Gemma 4" in line and "Qwen 3.6" in line for line in lines)
+    assert any("Parakeet" in line for line in lines)

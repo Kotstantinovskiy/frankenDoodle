@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from lecture2pdf import library
-from lecture2pdf.config import Settings
-from lecture2pdf.models import LectureDoc, Section
+from frankendoodle.core import library
+from frankendoodle.core.config import Settings
+from frankendoodle.core.models import LectureDoc, Section
 
 
 def make_run(
@@ -137,7 +137,7 @@ def test_delete_run_refuses_paths_outside_the_work_root(tmp_path: Path):
 
 def test_delete_run_takes_the_uploaded_copy_with_it(tmp_path: Path):
     """Загруженное видео — наша же копия, без неё «удалить» не освобождает диск."""
-    from lecture2pdf.utils import file_fingerprint
+    from frankendoodle.core.utils import file_fingerprint
 
     upload = tmp_path / "uploads" / "lecture.mp4"
     upload.parent.mkdir(parents=True)
@@ -160,3 +160,30 @@ def test_foreign_file_with_the_same_name_is_not_touched(tmp_path: Path):
     assert library.uploaded_source(record, tmp_path) is None
     library.delete_run(record, tmp_path)
     assert upload.exists()
+
+
+def test_fingerprint_survives_a_rename(tmp_path: Path):
+    from frankendoodle.core.utils import file_fingerprint
+
+    a = tmp_path / "lecture.mp4"
+    a.write_bytes(b"video payload" * 100)
+    before = file_fingerprint(a)
+    b = a.rename(tmp_path / "renamed.mp4")
+    assert file_fingerprint(b) == before
+    c = tmp_path / "lecture.mp4"
+    c.write_bytes(b"other payload" * 100)
+    assert file_fingerprint(c) != before
+
+
+def test_work_dir_is_reused_after_a_rename(tmp_path: Path):
+    from frankendoodle.core.config import Settings
+    from frankendoodle.pipeline import work_dir_for
+
+    cfg = Settings(work_root=str(tmp_path / "cache"))
+    video = tmp_path / "lecture.mp4"
+    video.write_bytes(b"video payload" * 100)
+    first = work_dir_for(video, cfg)
+    assert not first.exists()  # путь — не побочный эффект
+    first.mkdir(parents=True)
+    renamed = video.rename(tmp_path / "renamed.mp4")
+    assert work_dir_for(renamed, cfg) == first

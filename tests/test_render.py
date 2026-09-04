@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from lecture2pdf.render import latex_out, markdown_out, mathimg
-from lecture2pdf.render.pdf_reportlab import ReportLabRenderer, render_pdf
+from frankendoodle.render import latex_out, markdown_out, mathimg
+from frankendoodle.render.pdf_reportlab import ReportLabRenderer, render_pdf
 
 
 def test_math_renders_common_lecture_formulas(tmp_path: Path):
@@ -21,8 +21,33 @@ def test_math_renders_common_lecture_formulas(tmp_path: Path):
         assert image.path.exists() and image.width > 0
 
 
-def test_unsupported_environment_degrades_instead_of_crashing(tmp_path: Path):
-    assert mathimg.render(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", tmp_path) is None
+@pytest.mark.parametrize("environment", ["matrix", "pmatrix", "bmatrix", "vmatrix", "Bmatrix"])
+def test_matrix_environments_render(tmp_path: Path, environment: str):
+    image = mathimg.render(
+        rf"A = \begin{{{environment}}} a & b \\ c & d \end{{{environment}}}",
+        tmp_path,
+    )
+    assert image is not None
+    assert image.path.exists() and image.width > 0 and image.height > 0
+
+
+def test_multiple_matrices_render_as_one_formula(tmp_path: Path):
+    image = mathimg.render(
+        r"\begin{pmatrix} x \\ y \end{pmatrix} = "
+        r"\begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix} "
+        r"\begin{pmatrix} u \\ v \end{pmatrix}",
+        tmp_path,
+    )
+    assert image is not None
+    assert image.path.exists() and image.width > image.height
+
+
+def test_inline_matrix_uses_image_instead_of_literal_latex(tmp_path: Path):
+    from frankendoodle.render.pdf_reportlab import _inline_math
+
+    markup = _inline_math(r"v = \begin{pmatrix} x \\ y \end{pmatrix}", tmp_path, 10.5)
+    assert markup.startswith("<img ")
+    assert "begin" not in markup
 
 
 def test_aligned_is_split_into_lines(tmp_path: Path):
@@ -92,7 +117,7 @@ def test_section_title_with_a_formula_is_not_escaped(doc, cfg):
     doc.sections[0].title = "Политика и $\\epsilon$-жадный подход"
     tex = latex_out.LatexRenderer(doc, cfg).build_tex()
     assert "$\\epsilon$-жадный" in tex          # в самом заголовке формула живая
-    assert "\\section[Политика и epsilon-жадный подход]" in tex  # оглавление без разметки
+    assert "\\section[{Политика и epsilon-жадный подход}]" in tex  # оглавление без разметки
 
 
 def test_images_are_staged_under_ascii_names(doc, tmp_path: Path):
@@ -165,3 +190,62 @@ def test_reportlab_cover_hides_generation_and_model_metadata(doc, cfg, tmp_path)
     )
     assert "Собрано локально" not in text
     assert "ASR:" not in text and "LLM:" not in text
+
+
+def test_alias_replacement_does_not_eat_prefixes():
+    from frankendoodle.render.mathimg import sanitize
+
+    assert "\\left(" in sanitize(r"\displaystyle \left( \frac{a}{b} \right)")
+    assert sanitize(r"a \leq b") == r"a \leq b"
+    assert sanitize(r"a \le b") == r"a \leq b"
+    assert sanitize(r"\lVert x \rVert") == r"\| x \|"
+
+
+def test_reportlab_falls_back_to_builtin_fonts(doc, cfg, tmp_path: Path, monkeypatch):
+    """Без DejaVu запасной движок должен деградировать, а не падать."""
+    from frankendoodle.render import pdf_reportlab
+
+    monkeypatch.setattr(pdf_reportlab, "register_fonts", lambda: False)
+    out = tmp_path / "plain.pdf"
+    render_pdf(doc, cfg, out, tmp_path / "math")
+    assert out.exists() and out.stat().st_size > 1000
+
+
+def test_math_cache_is_per_run_directory(tmp_path: Path):
+    import shutil
+
+    from frankendoodle.render import mathimg
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    first = mathimg.render(r"x^2 + y^2", a)
+    assert first is not None and first.path.exists()
+    shutil.rmtree(a)
+    second = mathimg.render(r"x^2 + y^2", b)
+    assert second is not None and second.path.exists()
+    assert second.path.parent == b
+
+
+def test_bracket_in_section_title_does_not_break_the_section_command(doc, cfg):
+    doc.sections[0].title = "Отрезок [a, b] и его свойства"
+    tex = latex_out.LatexRenderer(doc, cfg).build_tex()
+    assert "\\section[{Отрезок [a, b] и его свойства}]" in tex
+
+
+def test_xelatex_runs_next_to_the_tex_file(tmp_path: Path, monkeypatch):
+    """Относительные пути картинок в .tex xelatex разрешает от cwd, не от файла."""
+    calls: list[dict] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(kwargs)
+        (tmp_path / "out" / "document.pdf").write_bytes(b"%PDF-1.4")
+        return __import__("subprocess").CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(latex_out, "compiler", lambda: "xelatex")
+    monkeypatch.setattr(latex_out.subprocess, "run", fake_run)
+    tex = tmp_path / "document.tex"
+    tex.write_text("\\documentclass{article}\\begin{document}x\\end{document}")
+
+    pdf = latex_out.compile_pdf(tex, tmp_path / "out")
+    assert pdf.exists()
+    assert calls and all(call["cwd"] == tmp_path for call in calls)
+    assert len(calls) == 2  # xelatex гоняется дважды ради оглавления

@@ -1,0 +1,35 @@
+The image contains several frames captured from one lecture at different moments,
+arranged in a grid from left to right, top to bottom.
+
+Decide two things.
+
+1. `kind` — what the recording mostly shows:
+
+- **SLIDES** — a presentation: prepared slides replacing one another. Consistent
+  styling, titles, bullet lists, ready-made diagrams and charts.
+- **BOARD** — a whiteboard or blackboard: the lecturer writes by hand, content
+  accumulates gradually and is wiped from time to time. A person usually stands
+  in front of it and covers part of what is written.
+- **SCREENCAST** — a shared computer screen: code editor, terminal, browser,
+  notebook. Content changes continuously, text is typed and scrolled.
+- **TALKING** — a talking person, studio or lecture hall: no meaningful visual
+  material.
+
+If the material is mixed, pick whatever fills most of the frames.
+
+2. `layout` — how the frame is composed:
+
+- **SINGLE** — one picture fills the whole frame: only slides, only the board,
+  only the screen or only the room.
+- **SPLIT** — the frame is stitched from several **different sources**: for
+  example a camera view of the lecturer at the board or in the room on the left
+  and a screen recording with the presentation or code on the right. The panes
+  occupy different parts of the frame, come from different sources and change
+  independently.
+
+A single camera shot showing several boards, a board and a projector screen,
+or a board and the lecturer is **SINGLE**: there is nothing to split.
+
+Answer with JSON only, no explanation and no markdown:
+
+{"kind": "SLIDES", "layout": "SPLIT"}

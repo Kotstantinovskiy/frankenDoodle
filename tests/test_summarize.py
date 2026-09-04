@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from lecture2pdf.config import Settings
-from lecture2pdf.models import Section, Segment, Slide, Transcript
-from lecture2pdf.summarize import (
+from frankendoodle.core.config import Settings
+from frankendoodle.core.models import Section, Segment, Slide, Transcript
+from frankendoodle.ai.summarize import (
     build_sections,
     parse_digest,
     parse_section_answer,
@@ -52,6 +52,24 @@ def test_sections_without_slides_fall_back_to_time_chunks():
     sections = build_sections(make_transcript(600), [], cfg)
     assert len(sections) > 1
     assert all(s.slide_indices == [] for s in sections)
+
+
+def test_old_cached_visual_text_fields_are_ignored_safely():
+    slide = Slide.from_dict(
+        {"index": 1, "image": "/tmp/a.png", "legacy_visual_text": "старый кэш"}
+    )
+    section = Section.from_dict(
+        {
+            "index": 1,
+            "start": 0,
+            "end": 1,
+            "slide_indices": [1],
+            "transcript_text": "текст",
+            "legacy_slide_texts": ["старый кэш"],
+        }
+    )
+    assert slide.image == "/tmp/a.png"
+    assert section.transcript_text == "текст"
 
 
 def test_tiny_section_is_merged_into_previous():
@@ -118,7 +136,6 @@ def test_vllm_sections_can_run_concurrently(tmp_path):
     cfg = Settings(
         llm_backend="vllm",
         hf_model="google/gemma-4-31B-it",
-        use_vision=False,
         llm_concurrency=4,
     )
     result = summarize_sections(sections, [], client, cfg, tmp_path)
