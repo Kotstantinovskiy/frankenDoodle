@@ -25,7 +25,7 @@ from PIL import Image
 from ..core.config import Settings
 from ..core.models import MediaInfo, Slide
 from ..core.utils import Progress, ensure_dir
-from .media import grab_frame, iter_gray_frames
+from .media import Region, grab_frame, iter_gray_frames, region_to_box, sampled_region_box
 
 log = logging.getLogger("frankenDoodle.slides")
 
@@ -173,20 +173,28 @@ def sample_video(
     info: MediaInfo,
     cfg: Settings,
     progress: Progress | None = None,
+    region: Region | None = None,
 ) -> tuple[list[float], list[int], list[np.ndarray], list[np.ndarray]]:
     """Один проход декодирования: времена, хэши и карты яркости кадров.
 
     Кадры складываем целиком (три часа при 0.5 к/с — это 22 МБ), потому что
     маску живого видео можно построить только увидев всю запись, а
     декодировать её второй раз слишком дорого.
+
+    `region` — панель с материалом в долях кадра: у составного кадра сравниваем
+    только её, иначе лектор в соседней панели с камерой выглядит как «слайд
+    меняется каждую секунду».
     """
     expected = max(1.0, info.duration * cfg.sample_fps)
     times: list[float] = []
     hashes: list[int] = []
     smalls: list[np.ndarray] = []
     profiles: list[np.ndarray] = []
+    pane = sampled_region_box(region, info.width, info.height) if region else None
 
     for count, (t, gray) in enumerate(iter_gray_frames(video, cfg.sample_fps), 1):
+        if pane:
+            gray = gray[pane[1] : pane[3], pane[0] : pane[2]]
         times.append(t)
         hashes.append(dhash(gray, cfg.hash_size))
         smalls.append(small_map(gray))
@@ -441,21 +449,43 @@ def deduplicate(
     return unique
 
 
-def crop_borders(image: Path, tolerance: int = 12, min_keep: float = 0.35) -> bool:
+def crop_to_region(image: Path, region: Region) -> tuple[int, int, int, int] | None:
+    """Вырезает из сохранённого кадра панель с материалом.
+
+    Возвращает рамку в пикселях исходного кадра или None, если резать нечего.
+    """
+    try:
+        with Image.open(image) as img:
+            rgb = img.convert("RGB")
+            box = region_to_box(region, rgb.width, rgb.height)
+            if box[2] - box[0] < 32 or box[3] - box[1] < 32:
+                return None
+            if box == (0, 0, rgb.width, rgb.height):
+                return None
+            rgb.crop(box).save(image)
+    except Exception:  # noqa: BLE001
+        return None
+    return box
+
+
+def crop_borders(
+    image: Path, tolerance: int = 12, min_keep: float = 0.35
+) -> tuple[int, int, int, int] | None:
     """Срезает однотонные поля вокруг кадра.
 
     Запись экрана почти всегда приезжает в чёрной рамке: демонстрируемое окно
     не совпадает по пропорциям с кадром. Эти поля занимают до трети площади —
     на них уходит место в PDF и лишние токены при отправке слайда модели.
 
-    Возвращает True, если картинку действительно обрезали.
+    Возвращает рамку обрезки в пикселях исходного кадра, если картинку
+    действительно обрезали, иначе None.
     """
     try:
         with Image.open(image) as img:
             rgb = img.convert("RGB")
             gray = np.asarray(rgb.convert("L"), dtype=np.int16)
     except Exception:  # noqa: BLE001
-        return False
+        return None
 
     height, width = gray.shape
     # цвет поля берём по углам: он одинаков у всех четырёх
@@ -463,7 +493,7 @@ def crop_borders(image: Path, tolerance: int = 12, min_keep: float = 0.35) -> bo
     border = float(np.median(corners))
     content = np.abs(gray - border) > tolerance
     if not content.any():
-        return False
+        return None
 
     rows = np.where(content.any(axis=1))[0]
     cols = np.where(content.any(axis=0))[0]
@@ -472,7 +502,7 @@ def crop_borders(image: Path, tolerance: int = 12, min_keep: float = 0.35) -> bo
 
     kept = ((bottom - top) * (right - left)) / (height * width)
     if kept > 0.985 or kept < min_keep:
-        return False  # резать нечего или срезали бы сам слайд
+        return None  # резать нечего или срезали бы сам слайд
 
     pad = 2
     box = (
@@ -485,9 +515,9 @@ def crop_borders(image: Path, tolerance: int = 12, min_keep: float = 0.35) -> bo
         with Image.open(image) as img:
             img.convert("RGB").crop(box).save(image)
     except Exception:  # noqa: BLE001
-        return False
+        return None
     log.debug("обрезал поля у %s: осталось %.0f%%", image.name, kept * 100)
-    return True
+    return box
 
 
 def extract_slides(
@@ -497,11 +527,13 @@ def extract_slides(
     out_dir: Path,
     progress: Progress | None = None,
     mode: str = "slides",
+    region: Region | None = None,
 ) -> list[Slide]:
     """Полный проход: кадры -> уникальные слайды с картинками.
 
     `mode` выбирает стратегию съёмки: у колоды слайдов есть дискретные смены,
-    у доски и экрана с кодом — нет, там снимаем регулярно.
+    у доски и экрана с кодом — нет, там снимаем регулярно. `region` — панель
+    с материалом у составного кадра: сравниваются и сохраняются только она.
     """
     if not info.has_video:
         return []
@@ -509,7 +541,7 @@ def extract_slides(
     if progress:
         progress.stage_start("slides", "разбор видеоряда")
 
-    times, hashes, smalls, profiles = sample_video(video, info, cfg, progress)
+    times, hashes, smalls, profiles = sample_video(video, info, cfg, progress, region)
     if not times:
         return []
 
@@ -566,8 +598,14 @@ def extract_slides(
         # Для доски границы определяет VLM + SAM на единственном этапе чистки.
         # Старый поиск однотонного поля может принять чистые поля доски за рамку
         # и срезать их до написанного. Для скринкаста/слайдов он всё ещё полезен.
+        crop = crop_to_region(png, region) if region else None
         if cfg.crop_borders and mode != "board":
-            crop_borders(png)
+            borders = crop_borders(png)
+            if borders:
+                # рамка полей считалась уже на вырезанной панели — переводим
+                # в координаты полного кадра, чтобы чистка резала так же
+                dx, dy = (crop[0], crop[1]) if crop else (0, 0)
+                crop = (dx + borders[0], dy + borders[1], dx + borders[2], dy + borders[3])
 
         slides.append(
             Slide(
@@ -576,6 +614,7 @@ def extract_slides(
                 occurrences=sorted(run.occurrences),
                 captured_at=run.rep_time,
                 phash=f"{run.rep_hash:x}",
+                crop=crop,
             )
         )
 

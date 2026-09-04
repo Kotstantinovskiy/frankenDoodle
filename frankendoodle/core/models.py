@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -64,6 +65,9 @@ class Slide:
     occurrences: list[tuple[float, float]] = field(default_factory=list)
     captured_at: float | None = None
     phash: str = ""  # hex
+    # рамка, по которой сохранённый кадр обрезан от полей (в пикселях полного
+    # кадра); нужна чистке, чтобы соседние кадры резать так же, а не сплющивать
+    crop: tuple[int, int, int, int] | None = None
 
     @property
     def start(self) -> float:
@@ -72,6 +76,10 @@ class Slide:
     @property
     def end(self) -> float:
         return max(o[1] for o in self.occurrences) if self.occurrences else 0.0
+
+    @property
+    def screen_time(self) -> float:
+        return sum(e - s for s, e in self.occurrences)
 
     @property
     def frame_time(self) -> float:
@@ -93,6 +101,7 @@ class Slide:
             occurrences=[tuple(o) for o in d.get("occurrences", [])],
             captured_at=d.get("captured_at"),
             phash=d.get("phash", ""),
+            crop=tuple(d["crop"]) if d.get("crop") else None,
         )
 
 

@@ -102,7 +102,7 @@ ALIASES = {
     r"\rvert": "|",
 }
 _ALIAS_RE = re.compile(
-    "|".join(re.escape(k) for k in sorted(ALIASES, key=len, reverse=True)) + r"(?![a-zA-Z])"
+    "(?:" + "|".join(re.escape(k) for k in sorted(ALIASES, key=len, reverse=True)) + r")(?![a-zA-Z])"
 )
 
 
@@ -142,14 +142,20 @@ def can_render(latex: str) -> bool:
 def render(latex: str, cache_dir: Path, fontsize: float = 11.0) -> MathImage | None:
     """Картинка формулы или None, если mathtext не справился."""
     key = hashlib.sha1(f"{latex}|{fontsize}".encode()).hexdigest()[:20]
-    if key in _CACHE:
-        return _CACHE[key]
+    # кэш в памяти живёт столько же, сколько процесс Streamlit; папка прогона —
+    # нет, поэтому она часть ключа, а картинка перепроверяется на диске
+    mem_key = (str(cache_dir), key)
+    cached = _CACHE.get(mem_key)
+    if cached is not None and cached.path.exists():
+        return cached
+    if mem_key in _CACHE and cached is None:
+        return None
 
     if MATRIX_RE.search(latex):
         result = _render_matrix_expression(latex, cache_dir, fontsize, key)
     else:
         result = _render_uncached(latex, cache_dir, fontsize, key)
-    _CACHE[key] = result
+    _CACHE[mem_key] = result
     return result
 
 

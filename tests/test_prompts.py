@@ -112,3 +112,13 @@ def test_prompt_version_tracks_template_contents(tmp_path):
 
 def test_available_languages_lists_template_folders():
     assert set(available_languages()) == set(languages.NATIVE_PROMPT_CODES)
+
+
+@pytest.mark.parametrize("language", ["ru", "en", "de"])
+@pytest.mark.parametrize("name", ["content_kind", "material_region", "slide_chain", "slide_regions"])
+def test_vision_templates_render_for_native_and_fallback_languages(language, name):
+    context = {"count": 3, "numbers": "1, 2, 3"} if name == "slide_chain" else {}
+    text = Prompts(language).render(name, **context)
+    assert text.strip()
+    if name in ("content_kind", "material_region"):
+        assert "JSON" in text

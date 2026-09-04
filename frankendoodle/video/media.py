@@ -72,6 +72,9 @@ def extract_audio(
     """16 кГц моно PCM для Parakeet."""
     require_ffmpeg()
     ensure_dir(out_wav.parent)
+    # пишем во временный файл: обрезанный после Ctrl+C `audio.wav` иначе
+    # принимался бы следующим запуском за готовый
+    tmp_wav = out_wav.with_name(out_wav.stem + ".part" + out_wav.suffix)
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -92,30 +95,28 @@ def extract_audio(
         "pcm_s16le",
         "-progress",
         "pipe:1",
-        str(out_wav),
+        str(tmp_wav),
     ]
-    # stderr пишем во временный файл, а не в пайп: читать его мы можем только
-    # после stdout, а до тех пор ошибки декодера переполнят буфер и подвесят
-    # ffmpeg вместе с нами
-    errors = tempfile.TemporaryFile()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True)
-    try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if line.startswith("out_time_us=") and duration > 0 and progress:
-                try:
-                    done = int(line.split("=", 1)[1]) / 1e6
-                except ValueError:
-                    continue
-                progress(done / duration, f"извлечение звука {done / duration:.0%}")
-    finally:
-        proc.wait()
-    if proc.returncode != 0:
-        errors.seek(0)
-        err = errors.read().decode("utf-8", "replace")
-        errors.close()
-        raise RuntimeError(f"ffmpeg не смог извлечь звук:\n{err[-1500:]}")
-    errors.close()
+    # stderr — во временный файл, как и при чтении кадров: шумный декодер
+    # способен переполнить буфер пайпа и подвесить ffmpeg навсегда
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True)
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if line.startswith("out_time_us=") and duration > 0 and progress:
+                    try:
+                        done = int(line.split("=", 1)[1]) / 1e6
+                    except ValueError:
+                        continue
+                    progress(done / duration, f"извлечение звука {done / duration:.0%}")
+        finally:
+            proc.wait()
+        if proc.returncode != 0:
+            errors.seek(0)
+            err = errors.read().decode("utf-8", "replace")
+            raise RuntimeError(f"ffmpeg не смог извлечь звук:\n{err[-1500:]}")
+    tmp_wav.replace(out_wav)
     if progress:
         progress(1.0, "звук извлечён")
     return out_wav
@@ -211,6 +212,38 @@ def iter_gray_frames(
         raise RuntimeError(f"Не удалось прочитать кадры из видео:\n{err[-1500:]}")
 
 
+Region = tuple[float, float, float, float]  # доли кадра: x1, y1, x2, y2
+
+
+def region_to_box(region: Region, width: int, height: int) -> tuple[int, int, int, int]:
+    """Доли кадра -> пиксели картинки размером width×height."""
+    x1, y1, x2, y2 = region
+    box = (
+        int(round(x1 * width)),
+        int(round(y1 * height)),
+        int(round(x2 * width)),
+        int(round(y2 * height)),
+    )
+    return (max(0, box[0]), max(0, box[1]), min(width, box[2]), min(height, box[3]))
+
+
+def sampled_region_box(
+    region: Region, src_w: int, src_h: int, dst_w: int = SAMPLE_W, dst_h: int = SAMPLE_H
+) -> tuple[int, int, int, int]:
+    """Та же панель на уменьшенном кадре из `iter_gray_frames`.
+
+    Кадр туда вписывается с сохранением пропорций и дополняется полями до
+    dst_w×dst_h, поэтому доли исходного кадра нельзя умножать на 320×180 в лоб.
+    """
+    if src_w <= 0 or src_h <= 0:
+        return region_to_box(region, dst_w, dst_h)
+    scale = min(dst_w / src_w, dst_h / src_h)
+    fit_w, fit_h = int(round(src_w * scale)), int(round(src_h * scale))
+    off_x, off_y = (dst_w - fit_w) // 2, (dst_h - fit_h) // 2
+    x1, y1, x2, y2 = region_to_box(region, fit_w, fit_h)
+    return (off_x + x1, off_y + y1, off_x + x2, off_y + y2)
+
+
 def grab_frame(video: Path, t: float, out_png: Path, max_width: int = 1600) -> Path:
     """Один кадр в полном разрешении на момент `t`."""
     require_ffmpeg()
@@ -235,4 +268,7 @@ def grab_frame(video: Path, t: float, out_png: Path, max_width: int = 1600) -> P
             str(out_png),
         ]
     )
+    # за концом потока ffmpeg молча выходит с нулём, не создав файла
+    if not out_png.is_file():
+        raise RuntimeError(f"ffmpeg не выдал кадр на {t:.1f}s (за концом потока?)")
     return out_png

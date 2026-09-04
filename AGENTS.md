@@ -4,7 +4,7 @@
 
 `frankendoodle/` contains the Python package. The main workflow is coordinated by
 `pipeline.py`. Shared configuration, models, and helpers live in `core/`; model
-inference, ASR, prompting, and summarization live in `ai/`; frame extraction, OCR,
+inference, ASR, prompting, and summarization live in `ai/`; frame extraction,
 cleanup, and slide detection live in `video/`; document output lives in `render/`.
 Localized Jinja prompts stay under `frankendoodle/prompts/<language>/`. The
 Streamlit entry point is `app.py`, while the CLI is exposed from

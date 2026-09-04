@@ -14,7 +14,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Iterable, Protocol
 
 import httpx
 
@@ -348,6 +348,7 @@ class MLXClient:
         text = result if isinstance(result, str) else getattr(result, "text", str(result))
         if on_token:
             on_token(text)
+        self.vision_ok = True
         return strip_thinking(text)
 
 
@@ -525,8 +526,14 @@ class HFClient:
         from transformers import TextIteratorStreamer
 
         tokenizer = getattr(handler, "tokenizer", handler)
+        # Таймаут на чтение: если generate упал (CUDA OOM — обычное дело для
+        # 35B), streamer.end() не вызовется, и без таймаута цикл ниже висел бы
+        # вечно, а исключение из потока терялось бы.
         streamer = TextIteratorStreamer(
-            tokenizer, skip_prompt=True, skip_special_tokens=True
+            tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
+            timeout=float(self.cfg.llm_timeout),
         )
         kwargs = dict(
             **inputs,
@@ -535,32 +542,32 @@ class HFClient:
             temperature=max(self.cfg.temperature, 1e-4),
             streamer=streamer,
         )
-        failure: list[Exception] = []
+        failure: list[BaseException] = []
 
-        def generate() -> None:
+        def worker() -> None:
             try:
                 with torch.inference_mode():
                     model.generate(**kwargs)
-            except Exception as exc:  # noqa: BLE001 — пробрасываем в вызывающий поток
+            except BaseException as exc:  # noqa: BLE001 — пробрасываем в основной поток
                 failure.append(exc)
-            finally:
-                # Без этого обрыв генерации (чаще всего нехватка VRAM) оставляет
-                # цикл ниже ждать следующий токен из очереди бесконечно.
                 streamer.end()
 
-        thread = threading.Thread(target=generate, daemon=True)
+        thread = threading.Thread(target=worker, daemon=True)
         thread.start()
 
         chunks: list[str] = []
-        for piece in streamer:
-            chunks.append(piece)
-            if on_token:
-                on_token(piece)
+        try:
+            for piece in streamer:
+                chunks.append(piece)
+                if on_token:
+                    on_token(piece)
+        except Exception as exc:  # queue.Empty по таймауту
+            raise LLMError(
+                f"Модель не ответила за {self.cfg.llm_timeout:.0f} с (HF generate)"
+            ) from exc
         thread.join()
         if failure:
-            raise LLMError(
-                f"Генерация на {self.cfg.hf_device} прервалась: {failure[0]}"
-            ) from failure[0]
+            raise LLMError(f"Ошибка генерации (HF): {failure[0]}") from failure[0]
         return strip_thinking("".join(chunks))
 
 

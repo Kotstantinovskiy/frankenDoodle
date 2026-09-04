@@ -51,7 +51,7 @@ class Regions:
     person: tuple[float, float, float, float] | None = None
 
 
-def _box(raw) -> tuple[float, float, float, float] | None:
+def parse_box(raw) -> tuple[float, float, float, float] | None:
     """`[x1, y1, x2, y2]` в тысячных долях кадра → доли единицы."""
     if not isinstance(raw, (list, tuple)) or len(raw) != 4:
         return None
@@ -77,7 +77,7 @@ def parse_regions(answer: str) -> Regions:
         return Regions()
     if not isinstance(data, dict):
         return Regions()
-    return Regions(board=_box(data.get("board")), person=_box(data.get("person")))
+    return Regions(board=parse_box(data.get("board")), person=parse_box(data.get("person")))
 
 
 def to_pixels(box: tuple[float, float, float, float], width: int, height: int) -> Box:
@@ -99,7 +99,7 @@ def ask_regions(
     image: Path, client: LLMClient, cfg: Settings, cache_dir: Path
 ) -> Regions:
     prompts = Prompts(cfg.doc_language)
-    key = text_key(prompt_version(), cfg.llm_key(), file_fingerprint(image))
+    key = text_key(prompt_version(), cfg.vision_key(), file_fingerprint(image))
     cache_path = cache_dir / f"regions_{key}.json"
     cached = read_json(cache_path)
     if cached is not None:
@@ -210,14 +210,26 @@ def median_patch(
     sam_model: str = "",
     sam_device: str = "auto",
     sam_mask_dilation: int = 9,
-) -> float:
+    crop: Box | None = None,
+) -> float | None:
     """Заменяет медианой только точную SAM-маску лектора на опорном кадре.
 
     Само изображение остаётся кадром в момент `moment`: фон, записи и положение
     камеры вне силуэта не смешиваются с другими секундами. Возвращается доля
-    изменившихся пикселей внутри маски. Если SAM недоступен или силуэт пуст,
-    кадр не меняется — прямоугольником по доске не рискуем.
+    изменившихся пикселей внутри маски; если SAM не настроен или недоступен —
+    None, чтобы вызывающий код отличал «не двигался» от «нечем убирать».
+    Если силуэт пуст, кадр не меняется — прямоугольником по доске не рискуем.
+
+    `crop` — рамка, по которой сохранённый кадр обрезан от полей: соседние
+    кадры режутся по ней же, а не сплющиваются под размер обрезки.
     """
+    if not sam_model:
+        log.warning("SAM 2 не настроен для %s — лектора не удаляю", image.name)
+        return None
+    if not sam2_mask.available():
+        log.warning("SAM 2 не установлен — лектора на %s не удаляю", image.name)
+        return None
+
     ensure_dir(tmp_dir)
     # Центральный сэмпл обязан совпадать с сохранённым опорным кадром: именно
     # его SAM-маску мы затем заменяем. Старые конфиги могли содержать чётное
@@ -237,6 +249,8 @@ def median_patch(
             grab_frame(video, max(0.0, moment + float(offset)), piece, max_width)
             with Image.open(piece) as frame:
                 rgb = frame.convert("RGB")
+                if crop and rgb.size != size:
+                    rgb = rgb.crop(crop)
                 if rgb.size != size:
                     rgb = rgb.resize(size, Image.LANCZOS)
                 samples.append((float(offset), np.asarray(rgb, dtype=np.uint8)))
@@ -250,9 +264,6 @@ def median_patch(
 
     frames = [frame for _, frame in samples]
     anchor_index = min(range(len(samples)), key=lambda index: abs(samples[index][0]))
-    if not sam_model:
-        log.warning("SAM 2 не настроен для %s — лектора не удаляю", image.name)
-        return 0.0
     try:
         person_masks = sam2_mask.lecturer_masks(
             frames,
@@ -264,7 +275,7 @@ def median_patch(
         )
     except sam2_mask.Sam2Unavailable as exc:
         log.warning("SAM 2 недоступен для %s — лектора не удаляю: %s", image.name, exc)
-        return 0.0
+        return None
 
     if len(person_masks) != len(frames):
         log.warning("SAM 2 вернул неполную последовательность масок для %s", image.name)
@@ -327,9 +338,13 @@ def clean_slide(
             sam_model=cfg.sam_model,
             sam_device=cfg.sam_device,
             sam_mask_dilation=cfg.sam_mask_dilation,
+            crop=slide.crop,
         )
-        report["moved"] = moved
-        report["person"] = "медиана" if moved >= MOVED_ENOUGH else "остался"
+        if moved is None:
+            report["person"] = "нет SAM"
+        else:
+            report["moved"] = moved
+            report["person"] = "медиана" if moved >= MOVED_ENOUGH else "остался"
 
     if board:
         with Image.open(image) as img:
@@ -421,6 +436,7 @@ def clean_slides(
 
     cropped = 0
     removed = 0
+    no_sam = 0
     occluded: set[int] = set()
     for i, (slide, report, error) in enumerate(reports, 1):
         if progress:
@@ -431,8 +447,9 @@ def clean_slides(
         assert report is not None
         cropped += bool(report["cropped"])
         removed += report["person"] == "медиана"
-        if report["person"] == "остался":
+        if report["person"] in ("остался", "нет SAM"):
             occluded.add(slide.index)
+        no_sam += report["person"] == "нет SAM"
         if report["cropped"] or report["person"] == "медиана":
             refresh_slide(slide, cfg)
 
@@ -447,9 +464,16 @@ def clean_slides(
         progress(1.0, f"обрезано {cropped}, лектор убран на {removed}")
 
     warnings: list[str] = []
-    if occluded:
+    if no_sam:
         warnings.append(
-            f"На {len(occluded)} кадрах лектор закрывает доску и стоял там всё время — "
+            f"SAM 2 не установлен или не настроен — лектор оставлен на {no_sam} кадрах. "
+            "Поставьте `uv sync --extra sam` (на NVIDIA он входит в `--extra cuda`) и "
+            "скачайте модель: `uv run hf download facebook/sam2.1-hiera-tiny`."
+        )
+    stuck = len(occluded) - no_sam
+    if stuck > 0:
+        warnings.append(
+            f"На {stuck} кадрах лектор закрывает доску и стоял там всё время — "
             "подставить настоящие пиксели неоткуда; кадры оставлены как есть."
         )
     return warnings, occluded

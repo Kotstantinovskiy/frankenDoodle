@@ -23,6 +23,7 @@ from .core.utils import (
     file_fingerprint,
     fmt_duration,
     read_json,
+    text_key,
     write_json,
 )
 from .render import latex_out, markdown_out, pdf_reportlab
@@ -61,8 +62,20 @@ STAGES = [
 
 
 def work_dir_for(video: Path, cfg: Settings) -> Path:
+    """Рабочая папка прогона: `<имя>_<отпечаток содержимого>`.
+
+    Если папка с таким отпечатком уже есть (видео переименовали), берём её —
+    иначе трёхчасовая расшифровка считалась бы заново. Папку здесь не создаём:
+    это делает сам пайплайн, а не тот, кто просто спросил путь.
+    """
+    root = Path(cfg.work_root)
+    fingerprint = file_fingerprint(video)
+    if root.is_dir():
+        existing = sorted(p for p in root.glob(f"*_{fingerprint}") if p.is_dir())
+        if existing:
+            return existing[0]
     name = "_".join(video.stem.split())[:40] or "lecture"
-    return ensure_dir(Path(cfg.work_root) / f"{name}_{file_fingerprint(video)}")
+    return root / f"{name}_{fingerprint}"
 
 
 # --------------------------------------------------------------------------- #
@@ -79,7 +92,7 @@ def run_pipeline(
         raise FileNotFoundError(f"Нет такого файла: {video}")
 
     progress = Progress(progress_fn)
-    work = work_dir_for(video, cfg)
+    work = ensure_dir(work_dir_for(video, cfg))
     warnings: list[str] = []
     log.info("рабочая папка: %s", work)
 
@@ -132,27 +145,34 @@ def run_pipeline(
     # ---------- 4. слайды ----------
     slides: list[Slide] = []
     mode = cfg.capture_mode
+    region = None
     if info.has_video:
         if mode == "auto":
-            mode = content_mod.MODE_FOR_KIND[
-                content_mod.detect_content_kind(video, info, cfg, client, work / "kind")
-            ]
-            log.info("режим съёмки: %s", mode)
-        slides_cache = work / f"slides_{cfg.slides_key()}_{mode}.json"
+            layout = content_mod.detect_layout(video, info, cfg, client, work / "kind")
+            mode, region = layout.mode, layout.region
+            log.info("режим съёмки: %s, панель: %s", mode, region or "весь кадр")
+        # панель с материалом меняет сами кадры — у неё свой кэш
+        layout_tag = mode + (f"_r{text_key(region)[:8]}" if region else "")
+        slides_cache = work / f"slides_{cfg.slides_key()}_{layout_tag}.json"
         cached = read_json(slides_cache)
         if cached:
             progress.stage_start("slides", "слайды из кэша")
             slides = [Slide.from_dict(s) for s in cached]
-            slides = [s for s in slides if Path(s.image).exists()]
-            progress(1.0, f"из кэша: {len(slides)} слайдов")
+            if not all(Path(s.image).exists() for s in slides):
+                # часть кадров удалена руками — берём не огрызок, а пересчитываем
+                log.info("кэш слайдов неполный, пересчитываю")
+                slides = []
+            else:
+                progress(1.0, f"из кэша: {len(slides)} слайдов")
         if not slides:
             slides = slides_mod.extract_slides(
                 video,
                 info,
                 cfg,
-                work / f"slides_{cfg.slides_key()}_{mode}",
+                work / f"slides_{cfg.slides_key()}_{layout_tag}",
                 progress,
                 mode,
+                region,
             )
             write_json(slides_cache, [s.to_dict() for s in slides])
         if not slides:
@@ -164,6 +184,7 @@ def run_pipeline(
     else:
         progress.stage_start("slides", "видеоряда нет, пропускаю")
         progress(1.0, "видеоряда нет")
+        layout_tag = mode
 
     # ---------- 5. чистка кадров ----------
     # До сверки моделью: обрезанный кадр без лектора и сверяется честнее —
@@ -176,7 +197,7 @@ def run_pipeline(
     crop_material = cfg.clean_crop if cfg.clean_slides else cfg.crop_borders
     if should_clean:
         clean_variant = (
-            f"{cfg.slides_key()}_{mode}_{cfg.clean_key()}_"
+            f"{cfg.slides_key()}_{layout_tag}_{cfg.clean_key()}_"
             f"p{int(remove_person)}c{int(crop_material)}"
         )
         clean_cache = work / f"clean_{clean_variant}.json"
@@ -214,8 +235,8 @@ def run_pipeline(
     progress.stage_start("dedup", "сверка слайдов")
     if slides:
         dedup_cache = (
-            work / f"dedup_{cfg.slides_key()}_{cfg.clean_key()}_{cfg.dedup_key()}"
-            f"_{cfg.llm_key()}.json"
+            work / f"dedup_{cfg.slides_key()}_{layout_tag}_{cfg.clean_key()}_{cfg.dedup_key()}"
+            f"_{cfg.vision_key()}.json"
         )
         cached = read_json(dedup_cache)
         loaded = False

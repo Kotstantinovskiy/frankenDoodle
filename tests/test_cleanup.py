@@ -43,6 +43,12 @@ def fixed_person_masks(frames, _anchor_index, _box, **_kwargs):
     return [np.all(frame == (40, 60, 90), axis=2) for frame in frames]
 
 
+@pytest.fixture(autouse=True)
+def sam_is_installed(monkeypatch):
+    """На машине разработки torch нет; маски всё равно подменяются в тестах."""
+    monkeypatch.setattr(cleanup.sam2_mask, "available", lambda: True)
+
+
 # --------------------------------------------------------------------------- #
 # Разбор ответа модели
 # --------------------------------------------------------------------------- #
@@ -321,8 +327,9 @@ def test_cleaning_settings_have_their_own_cache_key():
     assert plain.asr_key() == Settings(clean_slides=True).asr_key()
     assert plain.llm_key() == Settings(clean_slides=True).llm_key()
     assert plain.clean_key() != Settings(sam_mask_dilation=15).clean_key()
-    assert plain.slides_key() != Settings(sam_model="other/sam").slides_key()
-    assert plain.slides_key() != Settings(clean_window=240.0).slides_key()
+    # SAM и окно медианы работают только в чистке — съёмку слайдов не сбрасывают
+    assert plain.slides_key() == Settings(sam_model="other/sam").slides_key()
+    assert plain.slides_key() == Settings(clean_window=240.0).slides_key()
 
 
 def test_defaults_match_the_measured_window():
@@ -344,3 +351,61 @@ def test_occluded_frames_are_reported_for_dedup(tmp_path: Path, monkeypatch):
     warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), client, cfg, tmp_path / "c")
     assert occluded == {7}
     assert warnings and "лектор закрывает доску" in warnings[0]
+
+
+def test_grab_frame_complains_when_ffmpeg_makes_no_file(tmp_path, monkeypatch):
+    """За концом потока ffmpeg выходит с нулём, не создав файла."""
+    from frankendoodle.video import media
+
+    monkeypatch.setattr(media, "require_ffmpeg", lambda: None)
+    monkeypatch.setattr(media, "run", lambda cmd, **kw: None)
+    with pytest.raises(RuntimeError):
+        media.grab_frame(tmp_path / "v.mp4", 9999.0, tmp_path / "out.png")
+
+
+def test_neighbour_frames_are_cropped_like_the_stored_one(tmp_path: Path, monkeypatch):
+    """После crop_borders соседние кадры режутся той же рамкой, а не сплющиваются."""
+    seen: list[tuple[int, int]] = []
+
+    def masks(frames, anchor_index, box, **_kwargs):
+        seen.extend(frame.shape[:2] for frame in frames)
+        return [np.zeros(frame.shape[:2], dtype=bool) for frame in frames]
+
+    def grab(video, t, out_png, max_width=1600):
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        board_image(out_png, 160, size=(1280, 720))  # полный кадр
+        return out_png
+
+    monkeypatch.setattr(cleanup, "grab_frame", grab)
+    monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", masks)
+    image = board_image(tmp_path / "slide.png", size=(800, 600))  # уже обрезанный
+
+    cleanup.median_patch(
+        Path("v.mp4"), 100.0, image, (150, 50, 230, 210), tmp_path / "frames",
+        sam_model="fake/sam", crop=(240, 60, 1040, 660),
+    )
+    assert seen and all(shape == (600, 800) for shape in seen)
+
+
+def test_missing_sam_is_reported_honestly(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cleanup.sam2_mask, "available", lambda: False)
+
+    def explode(*a, **k):
+        raise AssertionError("без SAM кадры читать незачем")
+
+    monkeypatch.setattr(cleanup, "grab_frame", explode)
+    monkeypatch.setattr(cleanup, "crop_to_sam_box", lambda *_a, **_k: False)
+    image = board_image(tmp_path / "slide.png", person_x=160)
+    slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
+    cfg = Settings(clean_slides=True, clean_crop=False)
+    client = FakeClient('{"board": null, "person": [375, 250, 550, 830]}')
+
+    warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), client, cfg, tmp_path / "c")
+    assert occluded == {1}
+    assert len(warnings) == 1 and "SAM 2" in warnings[0] and "--extra sam" in warnings[0]
+
+
+def test_crop_box_survives_the_slide_cache_roundtrip():
+    slide = Slide(index=1, image="x.png", crop=(1, 2, 3, 4))
+    assert Slide.from_dict(slide.to_dict()).crop == (1, 2, 3, 4)
+    assert Slide.from_dict({"index": 1, "image": "x.png"}).crop is None

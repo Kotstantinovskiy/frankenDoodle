@@ -45,6 +45,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--llm-concurrency", type=int, default=4)
     parser.add_argument("--asr-batch-size", type=int, default=1)
+    parser.add_argument(
+        "--precision",
+        choices=["4bit", "8bit", "bf16"],
+        default="8bit",
+        help="cuda: точность весов Gemma (bf16 быстрее всего, если VRAM хватает)",
+    )
     return parser.parse_args()
 
 
@@ -87,6 +93,7 @@ def worker(
     vllm_url: str,
     llm_concurrency: int,
     asr_batch_size: int,
+    precision: str = "8bit",
 ) -> None:
     run_dir = Path(run_dir_text)
     configure_logging(run_dir / "logs" / f"gpu_{gpu}.log")
@@ -97,8 +104,6 @@ def worker(
     cfg = Settings(
         llm_backend=llm_backend,
         hf_model=GEMMA_MODEL,
-        hf_load_4bit=False,
-        hf_load_8bit=llm_backend == "cuda",
         hf_device=f"cuda:{gpu}",
         vllm_base_url=vllm_url,
         llm_concurrency=max(1, llm_concurrency),
@@ -113,6 +118,7 @@ def worker(
         clean_person=True,
         work_root=run_dir / "work_cache",
     )
+    cfg.set_hf_precision(precision if llm_backend == "cuda" else "bf16")
     write_json(run_dir / "configs" / f"gpu_{gpu}.json", cfg.to_dict())
 
     worker_status = run_dir / "status" / f"gpu_{gpu}.json"
@@ -229,6 +235,7 @@ def main() -> int:
         "vllm_url": args.vllm_url if args.llm_backend == "vllm" else None,
         "llm_concurrency": args.llm_concurrency,
         "asr_batch_size": args.asr_batch_size,
+        "precision": args.precision,
         "gpus": args.gpus,
         "videos": [
             {"path": str(video), "duration_seconds": durations[str(video)]}
@@ -257,6 +264,7 @@ def main() -> int:
                 args.vllm_url,
                 args.llm_concurrency,
                 args.asr_batch_size,
+                args.precision,
             ),
             name=f"frankenDoodle-gpu-{gpu}",
         )

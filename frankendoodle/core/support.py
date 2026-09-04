@@ -14,13 +14,8 @@ SUPPORTED_LLM_FAMILIES = {
     "qwen3.6": "Qwen 3.6",
 }
 
-SUPPORTED_ASR_FAMILIES = {
-    "parakeet": "Parakeet",
-}
-
-ASR_BACKEND_FAMILIES = {
-    "parakeet": "parakeet",
-}
+# Единственный ASR — Parakeet; выбора бэкенда нет, поэтому и проверять нечего.
+SUPPORTED_ASR = "Parakeet"
 
 _LLM_PATTERNS = {
     "gemma4": re.compile(r"(?:^|[/_.:-])gemma[-_.]?4(?:$|[/_.:-])", re.IGNORECASE),
@@ -40,10 +35,6 @@ def is_supported_llm(model_id: str) -> bool:
     return llm_family(model_id) is not None
 
 
-def asr_family(backend: str) -> str | None:
-    return ASR_BACKEND_FAMILIES.get(backend)
-
-
 def require_supported_llm(model_id: str) -> str:
     family = llm_family(model_id)
     if family is None:
@@ -52,18 +43,10 @@ def require_supported_llm(model_id: str) -> str:
     return family
 
 
-def require_supported_asr(backend: str) -> str:
-    family = asr_family(backend)
-    if family is None:
-        names = ", ".join(SUPPORTED_ASR_FAMILIES.values())
-        raise ValueError(f"ASR «{backend or '—'}» не поддерживается; поддерживаются только: {names}")
-    return family
-
-
 def support_lines() -> list[str]:
     """Human-readable compatibility matrix used by CLI and UI."""
     return [
-        "LLM: Gemma 4, Qwen 3.6",
-        "ASR: Parakeet",
+        "LLM: " + ", ".join(SUPPORTED_LLM_FAMILIES.values()),
+        f"ASR: {SUPPORTED_ASR}",
         "Другие семейства моделей не поддерживаются.",
     ]

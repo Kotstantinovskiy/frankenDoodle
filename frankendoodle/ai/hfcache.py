@@ -89,6 +89,9 @@ def list_cached_models() -> list[CachedModel]:
 
 
 def cache_root() -> Path:
-    from huggingface_hub import constants
-
+    """Папка кэша Hugging Face; без Hub-клиента — его стандартное расположение."""
+    try:
+        from huggingface_hub import constants
+    except ImportError:  # pragma: no cover
+        return Path.home() / ".cache" / "huggingface" / "hub"
     return Path(constants.HF_HUB_CACHE)

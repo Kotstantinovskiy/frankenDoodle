@@ -55,6 +55,8 @@ def test_audio_extraction_reports_progress_and_succeeds(tmp_path: Path, monkeypa
     reported: list[tuple[float, str]] = []
 
     def fake_popen(cmd, stdout=None, stderr=None, text=False):
+        # настоящий ffmpeg пишет во временный файл, который потом переименуют
+        Path(cmd[-1]).write_bytes(b"RIFF")
         return FakeProc(stderr, returncode=0)
 
     monkeypatch.setattr(media, "require_ffmpeg", lambda: None)

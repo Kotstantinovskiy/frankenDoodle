@@ -1,8 +1,9 @@
-"""Сборка PDF на ReportLab — движок по умолчанию, ничего кроме pip не требует.
+"""Сборка PDF на ReportLab — запасной движок, ничего кроме pip не требует.
 
 Формулы отрисовываются картинками через matplotlib mathtext (см. mathimg.py).
-Это покрывает подавляющее большинство лекционной математики; для полного
-LaTeX есть движок pdf_latex (tectonic/xelatex).
+Это покрывает подавляющее большинство лекционной математики; по умолчанию
+(`pdf_engine=auto`) при наличии tectonic/xelatex используется полный LaTeX из
+latex_out.py.
 """
 
 from __future__ import annotations
@@ -90,14 +91,16 @@ def _numeric_valign_supported() -> bool:
     return _NUMERIC_VALIGN
 
 
-def runs_to_markup(runs: list[Run], math_dir: Path, size: float = BODY_SIZE) -> str:
+def runs_to_markup(
+    runs: list[Run], math_dir: Path, size: float = BODY_SIZE, mono: str = MONO
+) -> str:
     out: list[str] = []
     for run in runs:
         if run.math:
-            out.append(_inline_math(run.text, math_dir, size))
+            out.append(_inline_math(run.text, math_dir, size, mono))
         elif run.code:
             out.append(
-                f'<font face="{MONO}" size="{size - 1:.1f}">{_escape(run.text)}</font>'
+                f'<font face="{mono}" size="{size - 1:.1f}">{_escape(run.text)}</font>'
             )
         else:
             text = _escape(run.text)
@@ -109,10 +112,10 @@ def runs_to_markup(runs: list[Run], math_dir: Path, size: float = BODY_SIZE) -> 
     return "".join(out) or "&nbsp;"
 
 
-def _inline_math(latex: str, math_dir: Path, size: float) -> str:
+def _inline_math(latex: str, math_dir: Path, size: float, mono: str = MONO) -> str:
     image = mathimg.render(latex, math_dir, fontsize=size)
     if image is None:
-        return f'<font face="{MONO}" size="{size - 1:.1f}">{_escape(latex)}</font>'
+        return f'<font face="{mono}" size="{size - 1:.1f}">{_escape(latex)}</font>'
     valign = f'valign="{-image.depth:.2f}"' if _numeric_valign_supported() else 'valign="middle"'
     return (
         f'<img src="{image.path}" width="{image.width:.2f}" '
@@ -140,7 +143,7 @@ class HRule(Flowable):
 # Шаблон документа
 # --------------------------------------------------------------------------- #
 class LectureTemplate(BaseDocTemplate):
-    def __init__(self, path: str, title: str, **kwargs):
+    def __init__(self, path: str, title: str, head_font: str = HEAD, **kwargs):
         super().__init__(
             path,
             pagesize=A4,
@@ -153,6 +156,7 @@ class LectureTemplate(BaseDocTemplate):
             **kwargs,
         )
         self.doc_title = title
+        self.head_font = head_font
         frame = Frame(
             self.leftMargin,
             self.bottomMargin,
@@ -170,7 +174,7 @@ class LectureTemplate(BaseDocTemplate):
 
     def _decorate(self, canvas, doc) -> None:
         canvas.saveState()
-        canvas.setFont(HEAD, 7.5)
+        canvas.setFont(self.head_font, 7.5)
         canvas.setFillColor(MUTED)
         title = self.doc_title
         if len(title) > 90:
@@ -326,6 +330,9 @@ class ReportLabRenderer:
         self.math_dir = math_dir
         self.unicode_ok = register_fonts()
         self.styles = _styles(self.unicode_ok)
+        # без DejaVu откатываемся на встроенные шрифты везде, а не только в стилях
+        self.head_font = HEAD if self.unicode_ok else "Helvetica"
+        self.mono = MONO if self.unicode_ok else "Courier"
         self.frame_width = PAGE_W - 2 * MARGIN
 
     # ---- подписи на языке документа ----
@@ -335,7 +342,7 @@ class ReportLabRenderer:
     # ---- сборка ----
     def build(self, out_path: Path) -> Path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        template = LectureTemplate(str(out_path), self.doc.title)
+        template = LectureTemplate(str(out_path), self.doc.title, head_font=self.head_font)
         story: list = []
         story += self._cover()
         story.append(NextPageTemplate("main"))
@@ -383,7 +390,7 @@ class ReportLabRenderer:
             for item in self.doc.outline:
                 story.append(
                     Paragraph(
-                        runs_to_markup(_inline(item), self.math_dir),
+                        runs_to_markup(_inline(item), self.math_dir, mono=self.mono),
                         s["bullet"],
                         bulletText="•",
                     )
@@ -397,7 +404,9 @@ class ReportLabRenderer:
         story: list = []
         used_slides: set[int] = set()
         for section in self.doc.sections:
-            opening: list = [Paragraph(_escape(section.title), s["h1"])]
+            opening: list = [
+                Paragraph(runs_to_markup(_inline(section.title), self.math_dir, mono=self.mono), s["h1"])
+            ]
             if self.cfg.include_timecodes:
                 opening.append(
                     Paragraph(
@@ -456,10 +465,10 @@ class ReportLabRenderer:
             # keepWithNext у стиля не спасает от разрыва перед самим заголовком,
             # если под ним осталась пара строк — держим его вместе со следующим
             # блоком явно на уровне story
-            return [Paragraph(runs_to_markup(block.runs, self.math_dir), s[key])]
+            return [Paragraph(runs_to_markup(block.runs, self.math_dir, mono=self.mono), s[key])]
 
         if isinstance(block, MdParagraph):
-            return [Paragraph(runs_to_markup(block.runs, self.math_dir), s["body"])]
+            return [Paragraph(runs_to_markup(block.runs, self.math_dir, mono=self.mono), s["body"])]
 
         if isinstance(block, ListBlock):
             out = []
@@ -468,7 +477,7 @@ class ReportLabRenderer:
                 bullet = f"{item.number or i}." if block.ordered else ("–" if item.level else "•")
                 out.append(
                     Paragraph(
-                        runs_to_markup(item.runs, self.math_dir), style, bulletText=bullet
+                        runs_to_markup(item.runs, self.math_dir, mono=self.mono), style, bulletText=bullet
                     )
                 )
             return out
@@ -510,12 +519,12 @@ class ReportLabRenderer:
     def _table(self, block: TableBlock) -> list:
         s = self.styles
         cell = ParagraphStyle("L2PCell", parent=s["body"], alignment=0, spaceAfter=0)
-        head = ParagraphStyle("L2PCellHead", parent=cell, fontName=HEAD if self.unicode_ok else "Helvetica")
-        data = [[Paragraph(runs_to_markup(c, self.math_dir, 9.5), head) for c in block.header]]
+        head = ParagraphStyle("L2PCellHead", parent=cell, fontName=self.head_font)
+        data = [[Paragraph(runs_to_markup(c, self.math_dir, 9.5, mono=self.mono), head) for c in block.header]]
         for row in block.rows:
             row = row + [[]] * (len(block.header) - len(row))
             data.append(
-                [Paragraph(runs_to_markup(c, self.math_dir, 9.5), cell) for c in row[: len(block.header)]]
+                [Paragraph(runs_to_markup(c, self.math_dir, 9.5, mono=self.mono), cell) for c in row[: len(block.header)]]
             )
         columns = max(1, len(block.header))
         table = Table(data, colWidths=[self.frame_width / columns] * columns, repeatRows=1)
@@ -544,8 +553,8 @@ class ReportLabRenderer:
             for term, definition in self.doc.glossary:
                 story.append(
                     Paragraph(
-                        f"<b>{runs_to_markup(_inline(term), self.math_dir)}</b> — "
-                        + runs_to_markup(_inline(definition), self.math_dir),
+                        f"<b>{runs_to_markup(_inline(term), self.math_dir, mono=self.mono)}</b> — "
+                        + runs_to_markup(_inline(definition), self.math_dir, mono=self.mono),
                         s["body"],
                     )
                 )

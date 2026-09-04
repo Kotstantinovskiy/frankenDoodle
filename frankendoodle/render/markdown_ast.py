@@ -190,10 +190,13 @@ _ORDERED = re.compile(r"^(\s*)(\d+)[.)]\s+(.*)$")
 _RULE = re.compile(r"^\s*([-*_])\1{2,}\s*$")
 _FENCE = re.compile(r"^\s*```+\s*(\S*)\s*$")
 _TABLE_SEP = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
+# `\[` и `\]` как границы выключной формулы; `\\[2pt]` (межстрочный интервал
+# внутри матриц) под это не подпадает
+_BRACKET_MATH = re.compile(r"(?<!\\)\\[\[\]]")
 
 
-def _display_delimiters_to_dollars(lines: list[str]) -> list[str]:
-    r"""`\[ … \]` -> `$$ … $$`, но не внутри code fence, где это просто текст."""
+def _normalize_display_math(lines: list[str]) -> list[str]:
+    r"""`\[ ... \]` -> `$$ ... $$`, не трогая содержимое код-блоков."""
     out: list[str] = []
     in_fence = False
     for line in lines:
@@ -201,12 +204,12 @@ def _display_delimiters_to_dollars(lines: list[str]) -> list[str]:
             in_fence = not in_fence
             out.append(line)
             continue
-        out.append(line if in_fence else line.replace("\\[", "$$").replace("\\]", "$$"))
+        out.append(line if in_fence else _BRACKET_MATH.sub("$$", line))
     return out
 
 
 def parse_markdown(text: str) -> list[Block]:
-    lines = _display_delimiters_to_dollars((text or "").replace("\r\n", "\n").split("\n"))
+    lines = _normalize_display_math((text or "").replace("\r\n", "\n").split("\n"))
     blocks: list[Block] = []
     para: list[str] = []
     i = 0
@@ -258,15 +261,16 @@ def parse_markdown(text: str) -> list[Block]:
         if stripped.startswith("$$"):
             flush_para()
             rest = stripped[2:]
-            latex, closing, tail = rest.partition("$$")
-            if closing:
-                if latex.strip():
-                    blocks.append(MathBlock(latex.strip()))
-                # хвост после закрывающего `$$` — обычный текст, а не формула
+            if "$$" in rest:
+                # однострочная формула; текст после закрывающего `$$`
+                # («$$x=1$$, где ...») — обычная строка, а не часть формулы
+                inner, _, tail = rest.partition("$$")
+                if inner.strip():
+                    blocks.append(MathBlock(inner.strip()))
                 if tail.strip():
-                    lines[i : i + 1] = [tail.strip()]
-                else:
-                    i += 1
+                    lines[i] = tail.lstrip()
+                    continue
+                i += 1
                 continue
             body = [rest] if rest else []
             i += 1
@@ -274,10 +278,13 @@ def parse_markdown(text: str) -> list[Block]:
                 body.append(lines[i])
                 i += 1
             if i < len(lines):
-                tail = lines[i].split("$$", 1)[0]
-                if tail.strip():
-                    body.append(tail)
-                i += 1
+                before, _, after = lines[i].partition("$$")
+                if before.strip():
+                    body.append(before)
+                if after.strip():
+                    lines[i] = after.lstrip()
+                else:
+                    i += 1
             latex = "\n".join(body).strip()
             if latex:
                 blocks.append(MathBlock(latex))
@@ -356,8 +363,49 @@ def _split_display_line(line: str) -> list[str]:
     return out
 
 
+def _split_cells(line: str) -> list[str]:
+    """Ячейки таблицы: `|` внутри формулы или кода — не разделитель.
+
+    В математических лекциях `$|x|$` и `$\\|w\\|$` в таблицах — норма;
+    наивный `split("|")` разваливал такую ячейку на несколько и терял хвост
+    строки. Вне формулы `\\|` — экранированная вертикальная черта.
+    """
+    cells: list[str] = []
+    cur: list[str] = []
+    in_math = in_code = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            nxt = line[i + 1]
+            if not in_math and not in_code and nxt == "|":
+                cur.append("|")
+            else:
+                cur.append(ch + nxt)
+            i += 2
+            continue
+        if ch == "`" and not in_math:
+            in_code = not in_code
+        elif ch == "$" and not in_code:
+            in_math = not in_math
+        elif ch == "|" and not in_math and not in_code:
+            cells.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    cells.append("".join(cur))
+    return cells
+
+
 def _table_row(line: str) -> list[list[Run]]:
-    cells = line.strip().strip("|").split("|")
+    cells = _split_cells(line.strip())
+    # ведущая и замыкающая `|` дают пустые крайние ячейки
+    if cells and not cells[0].strip():
+        cells = cells[1:]
+    if cells and not cells[-1].strip():
+        cells = cells[:-1]
     return [parse_inline(c.strip()) for c in cells]
 
 
@@ -378,7 +426,7 @@ def _parse_list(lines: list[str], i: int) -> tuple[ListBlock, int]:
             )
         elif (
             line.strip()
-            and line.startswith(("   ", "\t"))
+            and line.startswith(("  ", "\t"))
             and block.items
             # выключная формула или код с отступом внутри списка — это не
             # продолжение пункта: проглотив их сюда, мы потеряли бы формулу,

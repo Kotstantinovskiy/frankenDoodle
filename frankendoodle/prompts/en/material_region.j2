@@ -1,0 +1,29 @@
+The image is a frame from a lecture recording. The frame is stitched from
+several panes: usually a camera view of the lecturer (at the board or in the
+room) next to a presentation or a computer screen.
+
+Find the pane with the **teaching material** — the one worth keeping in the notes:
+
+- Prepared slides or a screen with code always beat the camera view of the
+  lecturer: they hold the whole material, the camera only shows who is talking.
+- If the only material is a board the lecturer writes on, keep the board pane.
+- A pane with a talking person, the room, a splash screen or a logo is not
+  material — it gets removed.
+
+Return the rectangle of the **whole pane** — edge to edge, including margins,
+empty space and the window frame, not just around the text: the content must
+not be cut, and a pane usually spans the full frame height.
+
+If the material pane fills almost the whole frame, return `null`. If this is a
+single camera shot showing several boards, a board and a projector screen, or a
+board and the lecturer, it is not a composite frame: return `null`, cropping it
+would lose material.
+
+In `content` say what the chosen pane shows: SLIDES, BOARD or SCREENCAST.
+
+Coordinates are integers from 0 to 1000, a share of the frame width and height:
+`[x1, y1, x2, y2]` with `x1 < x2` and `y1 < y2`, origin at the top-left corner.
+
+Answer with JSON only, no explanation and no markdown:
+
+{"material": [340, 0, 1000, 1000], "content": "SLIDES"}

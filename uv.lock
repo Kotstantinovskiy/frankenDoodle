@@ -575,6 +575,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
+    { name = "huggingface-hub" },
     { name = "jinja2" },
     { name = "matplotlib" },
     { name = "numpy" },
@@ -616,6 +617,7 @@ requires-dist = [
     { name = "accelerate", marker = "extra == 'cuda'", specifier = ">=1.0" },
     { name = "bitsandbytes", marker = "(sys_platform == 'linux' and extra == 'cuda') or (sys_platform == 'win32' and extra == 'cuda')", specifier = ">=0.45" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "huggingface-hub", specifier = ">=0.30" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "librosa", marker = "extra == 'cuda'", specifier = ">=0.10" },
     { name = "matplotlib", specifier = ">=3.8" },
@@ -1763,12 +1765,12 @@ name = "parakeet-mlx"
 version = "0.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "dacite" },
-    { name = "huggingface-hub" },
-    { name = "librosa" },
-    { name = "mlx" },
-    { name = "numpy" },
-    { name = "typer" },
+    { name = "dacite", marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "huggingface-hub", marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "librosa", marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "mlx", marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "numpy", marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "typer", marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/5b/1a/d7ab33b3e25dcf2d97d0192fd1e718f2c6e69b5775370413e144fef54256/parakeet_mlx-0.5.2.tar.gz", hash = "sha256:6c6ba3c4d42ebf015dde515e5a83858a516add3f5b2c6bd4a7be5c4ba8bd4d02", size = 37791, upload-time = "2026-06-05T07:52:35.473Z" }
 wheels = [

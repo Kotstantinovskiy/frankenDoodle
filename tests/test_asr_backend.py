@@ -78,9 +78,11 @@ def test_mlx_repo_is_swapped_for_the_torch_path():
     assert parakeet_repo("nvidia/parakeet-tdt-0.6b-v3") == "nvidia/parakeet-tdt-0.6b-v3"
 
 
-def test_device_is_part_of_the_cache_key():
-    """int8 на процессоре и float16 на карте дают разный текст."""
-    assert Settings(asr_device="cpu").asr_key() != Settings(asr_device="cuda:0").asr_key()
+def test_device_and_language_do_not_invalidate_asr_cache():
+    """Видеокарта решает, где считать, а язык Parakeet как подсказку не получает."""
+    assert Settings(asr_device="cpu").asr_key() == Settings(asr_device="cuda:0").asr_key()
+    assert Settings(language="ru").asr_key() == Settings(language="en").asr_key()
+    assert Settings(parakeet_model="a").asr_key() != Settings(parakeet_model="b").asr_key()
 
 
 def test_batch_size_does_not_invalidate_identical_asr_cache():
@@ -97,20 +99,40 @@ def test_timestamps_are_grouped_into_sentences():
         {"text": " Второе", "start": 1.2, "end": 1.6},
         {"text": " предложение.", "start": 1.6, "end": 2.4},
     ]
-    segments = _segments_from_timestamps(tokens)
+    segments = _segments_from_timestamps(tokens, "")
     assert [s.text for s in segments] == ["Привет мир.", "Второе предложение."]
     assert segments[0].start == 0.0 and segments[0].end == 1.0
-    assert segments[1].end == 2.4
+    # пауза 1.0–1.2 не приписывается второму предложению
+    assert segments[1].start == 1.2 and segments[1].end == 2.4
+
+
+def test_sentence_start_is_its_first_token_not_previous_end():
+    from frankendoodle.ai.transcribe import _segments_from_timestamps
+
+    tokens = [("Раз.", 0.0, 0.5), (" Два.", 30.0, 30.4)]
+    segments = _segments_from_timestamps(tokens, "", offset=10.0)
+    assert segments[1].start == 40.0 and segments[1].end == 40.4
 
 
 def test_tuple_timestamps_are_also_understood():
     from frankendoodle.ai.transcribe import _segments_from_timestamps
 
-    segments = _segments_from_timestamps([("Раз.", 0.0, 0.4), ("Два.", 0.4, 0.9)])
+    segments = _segments_from_timestamps([("Раз.", 0.0, 0.4), ("Два.", 0.4, 0.9)], "")
     assert len(segments) == 2
 
 
 def test_unparsable_timestamps_give_nothing_rather_than_garbage():
     from frankendoodle.ai.transcribe import _segments_from_timestamps
 
-    assert _segments_from_timestamps([{"text": "х"}, None, 42]) == []
+    assert _segments_from_timestamps([{"text": "х"}, None, 42], "") == []
+
+
+def test_batches_are_capped_by_seconds_as_well_as_count():
+    from frankendoodle.ai.transcribe import plan_batches
+
+    ten_minutes = [(i * 620.0, (i + 1) * 620.0) for i in range(8)]
+    batches = plan_batches(ten_minutes, batch_size=4, max_seconds=1500.0)
+    assert all(len(b) <= 2 for b in batches) and sum(len(b) for b in batches) == 8
+    short = [(i * 60.0, (i + 1) * 60.0) for i in range(5)]
+    assert plan_batches(short, batch_size=4, max_seconds=1500.0) == [[0, 1, 2, 3], [4]]
+    assert plan_batches(short, batch_size=1) == [[0], [1], [2], [3], [4]]

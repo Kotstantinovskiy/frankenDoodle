@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from frankendoodle.core import library
+from frankendoodle.core.config import Settings
 from frankendoodle.core.models import LectureDoc, Section
 
 
@@ -86,7 +87,7 @@ def test_record_carries_what_the_list_shows(tmp_path: Path):
 def test_load_result_restores_document_and_transcript(tmp_path: Path):
     make_run(tmp_path, "lecture", "Лекция")
     record = library.list_runs(tmp_path)[0]
-    result = library.load_result(record)
+    result = library.load_result(record, Settings(work_root=tmp_path))
 
     assert result.doc.title == "Лекция"
     assert len(result.doc.sections) == 1
@@ -98,7 +99,7 @@ def test_load_result_restores_document_and_transcript(tmp_path: Path):
 def test_load_result_survives_missing_transcript(tmp_path: Path):
     work = make_run(tmp_path, "lecture", "Лекция")
     (work / "transcript_abc.json").unlink()
-    result = library.load_result(library.list_runs(tmp_path)[0])
+    result = library.load_result(library.list_runs(tmp_path)[0], Settings())
     assert result.transcript.segments == []
 
 
@@ -159,3 +160,30 @@ def test_foreign_file_with_the_same_name_is_not_touched(tmp_path: Path):
     assert library.uploaded_source(record, tmp_path) is None
     library.delete_run(record, tmp_path)
     assert upload.exists()
+
+
+def test_fingerprint_survives_a_rename(tmp_path: Path):
+    from frankendoodle.core.utils import file_fingerprint
+
+    a = tmp_path / "lecture.mp4"
+    a.write_bytes(b"video payload" * 100)
+    before = file_fingerprint(a)
+    b = a.rename(tmp_path / "renamed.mp4")
+    assert file_fingerprint(b) == before
+    c = tmp_path / "lecture.mp4"
+    c.write_bytes(b"other payload" * 100)
+    assert file_fingerprint(c) != before
+
+
+def test_work_dir_is_reused_after_a_rename(tmp_path: Path):
+    from frankendoodle.core.config import Settings
+    from frankendoodle.pipeline import work_dir_for
+
+    cfg = Settings(work_root=str(tmp_path / "cache"))
+    video = tmp_path / "lecture.mp4"
+    video.write_bytes(b"video payload" * 100)
+    first = work_dir_for(video, cfg)
+    assert not first.exists()  # путь — не побочный эффект
+    first.mkdir(parents=True)
+    renamed = video.rename(tmp_path / "renamed.mp4")
+    assert work_dir_for(renamed, cfg) == first

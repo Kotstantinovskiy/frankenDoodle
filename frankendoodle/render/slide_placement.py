@@ -26,7 +26,7 @@ def clean_caption(text: str, max_words: int = 8) -> str:
     return " ".join(text.split()[:max_words])
 
 
-def fallback_caption(section_title: str = "") -> str:
+def fallback_caption(slide: Slide, section_title: str = "") -> str:
     """Описание для редкого случая, когда модель забыла или испортила подпись."""
     caption = clean_caption(section_title)
     return caption if len(caption.split()) >= 2 else "Lecture material illustration"
@@ -62,7 +62,7 @@ def normalize_slide_markers(
         seen.add(index)
         caption = clean_caption(match.group(2))
         if len(caption.split()) < 2:
-            caption = fallback_caption(section_title)
+            caption = fallback_caption(allowed[index], section_title)
         return slide_marker(index, caption)
 
     normalized = SLIDE_MARKER_RE.sub(canonical, body or "").strip()
@@ -73,7 +73,7 @@ def normalize_slide_markers(
     blocks = [block.strip() for block in re.split(r"\n{2,}", normalized) if block.strip()]
     if not blocks:
         return "\n\n".join(
-            slide_marker(index, fallback_caption(section_title))
+            slide_marker(index, fallback_caption(allowed[index], section_title))
             for index in missing
         )
 
@@ -81,7 +81,7 @@ def normalize_slide_markers(
     for number, index in enumerate(missing, 1):
         position = min(len(blocks) - 1, max(0, round(number * len(blocks) / (len(missing) + 1)) - 1))
         insert_after.setdefault(position, []).append(
-            slide_marker(index, fallback_caption(section_title))
+            slide_marker(index, fallback_caption(allowed[index], section_title))
         )
 
     out: list[str] = []

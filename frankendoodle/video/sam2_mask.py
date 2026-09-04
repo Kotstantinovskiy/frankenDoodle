@@ -37,12 +37,25 @@ class Sam2Unavailable(RuntimeError):
     """SAM 2 is not installed, cannot be loaded, or cannot run."""
 
 
+INSTALL_HINT = "нужен extra `sam` (на NVIDIA входит в `cuda`): uv sync --extra sam"
+
+
+def available() -> bool:
+    """Установлены ли torch и transformers с SAM 2 — без их импорта в тестах."""
+    import importlib.util
+
+    return (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("transformers") is not None
+    )
+
+
 def resolve_device(requested: str = "auto") -> str:
     """Resolve ``auto`` without importing torch during ordinary CPU tests."""
     try:
         import torch
     except ImportError as exc:  # pragma: no cover - exercised on base installs
-        raise Sam2Unavailable("нужен extra `cuda`: uv sync --extra cuda") from exc
+        raise Sam2Unavailable(INSTALL_HINT) from exc
 
     if requested and requested != "auto":
         return requested
@@ -59,7 +72,7 @@ def _load(model_id: str, requested_device: str):
         from transformers import Sam2VideoModel, Sam2VideoProcessor
     except (ImportError, AttributeError) as exc:
         raise Sam2Unavailable(
-            "для SAM 2 нужны torch и transformers с Sam2VideoModel"
+            f"для SAM 2 нужны torch и transformers с Sam2VideoModel — {INSTALL_HINT}"
         ) from exc
 
     device = resolve_device(requested_device)

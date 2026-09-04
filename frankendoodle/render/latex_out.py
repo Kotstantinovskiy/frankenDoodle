@@ -67,11 +67,11 @@ def clean_math(latex: str) -> str:
     return FORBIDDEN.sub("", latex).replace("\r", "")
 
 
-def compiler() -> tuple[str, str] | None:
-    """(binary, kind) или None."""
+def compiler() -> str | None:
+    """Имя найденного компилятора или None."""
     for name in ("tectonic", "xelatex", "lualatex"):
         if which(name):
-            return name, name
+            return name
     return None
 
 
@@ -208,7 +208,7 @@ class LatexRenderer:
             # в заголовке попадаются формулы; в оглавление и закладки PDF
             # уходит вариант без разметки
             out.append(
-                f"\\section[{self._plain(section.title)}]"
+                f"\\section[{{{self._plain(section.title)}}}]"
                 f"{{{self._inline(section.title)}}}"
             )
             if self.cfg.include_timecodes:
@@ -354,10 +354,9 @@ class LatexRenderer:
 
 # --------------------------------------------------------------------------- #
 def compile_pdf(tex_path: Path, out_dir: Path, timeout: float = 600.0) -> Path:
-    found = compiler()
-    if not found:
+    binary = compiler()
+    if not binary:
         raise RuntimeError("Не найден LaTeX-компилятор (tectonic / xelatex)")
-    binary, _ = found
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if binary == "tectonic":
@@ -382,8 +381,15 @@ def compile_pdf(tex_path: Path, out_dir: Path, timeout: float = 600.0) -> Path:
     last_error = ""
     runs = 1 if binary == "tectonic" else 2  # tectonic сам гоняет столько проходов, сколько нужно
     for _ in range(runs):
+        # cwd — папка с .tex: xelatex/lualatex ищут `img/slide_001.png` из
+        # \includegraphics относительно текущей директории, а не входного файла
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, errors="replace", timeout=timeout
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            cwd=tex_path.parent,
         )
         last_error = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode != 0:

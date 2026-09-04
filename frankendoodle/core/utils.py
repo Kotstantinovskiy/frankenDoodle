@@ -69,11 +69,14 @@ def ensure_dir(p: Path) -> Path:
 
 
 def file_fingerprint(path: Path, chunk: int = 1 << 20) -> str:
-    """Быстрый отпечаток большого файла: размер + начало + середина + конец."""
+    """Быстрый отпечаток большого файла: размер + начало + середина + конец.
+
+    Имя файла в отпечаток не входит: переименование видео не должно ломать
+    кэш, а другой файл с тем же именем — подхватывать чужой.
+    """
     size = path.stat().st_size
     h = hashlib.sha1()
     h.update(str(size).encode())
-    h.update(path.name.encode())
     with path.open("rb") as f:
         for offset in (0, max(0, size // 2 - chunk // 2), max(0, size - chunk)):
             f.seek(offset)

@@ -74,6 +74,7 @@ def test_median_patch_uses_sam_masks(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(cleanup, "grab_frame", grab)
     monkeypatch.setattr(sam2_mask, "lecturer_masks", segment)
+    monkeypatch.setattr(sam2_mask, "available", lambda: True)
     image = tmp_path / "slide.png"
     anchor = frame(True)
     anchor[30, 72] = (7, 11, 13)  # внутри грубой рамки, но вне точной маски

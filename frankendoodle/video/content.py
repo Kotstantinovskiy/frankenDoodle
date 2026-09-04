@@ -10,15 +10,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..ai.llm import LLMClient
 from ..ai.prompting import Prompts, prompt_version
 from ..core.config import Settings
 from ..core.models import MediaInfo
-from ..core.utils import ensure_dir, read_json, text_key, write_json
-from .media import grab_frame
+from ..core.utils import Progress, ensure_dir, read_json, text_key, write_json
+from .cleanup import parse_box
+from .media import Region, grab_frame
 
 log = logging.getLogger("frankenDoodle.content")
 
@@ -72,6 +76,19 @@ def sample_grid(
     return out
 
 
+@dataclass
+class Layout:
+    """Что на записи и где именно в кадре лежит материал."""
+
+    kind: str
+    # панель с материалом в долях кадра; None — весь кадр
+    region: Region | None = None
+
+    @property
+    def mode(self) -> str:
+        return MODE_FOR_KIND[self.kind]
+
+
 def parse_kind(answer: str) -> str:
     text = (answer or "").strip().upper()
     for kind in KINDS:
@@ -80,30 +97,147 @@ def parse_kind(answer: str) -> str:
     return "slides"
 
 
-def detect_content_kind(
+def is_split(answer: str) -> bool:
+    """Модель сказала, что кадр склеен из нескольких панелей."""
+    return "SPLIT" in (answer or "").upper()
+
+
+# Панель меньше этой доли кадра — не панель, а плашка или логотип; больше —
+# по сути весь кадр, резать нечего
+MIN_PANE_AREA = 0.15
+MAX_PANE_AREA = 0.90
+
+
+# Ближе этого к краю кадра рамка считается упирающейся в край
+EDGE_SNAP = 0.04
+
+
+def normalize_pane(region: Region) -> Region:
+    """Прижимает рамку к краям кадра и растягивает боковую панель на всю высоту.
+
+    Модель, даже когда просишь всю панель, норовит обвести только текст. Для
+    склейки «камера | экран» панель занимает всю высоту кадра, поэтому рамка,
+    упёршаяся в левый или правый край, тянется сверху донизу.
+    """
+    x1, y1, x2, y2 = region
+    x1 = 0.0 if x1 < EDGE_SNAP else x1
+    y1 = 0.0 if y1 < EDGE_SNAP else y1
+    x2 = 1.0 if x2 > 1 - EDGE_SNAP else x2
+    y2 = 1.0 if y2 > 1 - EDGE_SNAP else y2
+    if (x1 == 0.0 or x2 == 1.0) and y2 - y1 >= 0.5:
+        y1, y2 = 0.0, 1.0
+    return (x1, y1, x2, y2)
+
+
+# Как модель называет содержимое панели -> наш вид записи
+PANE_CONTENT = {
+    "slides": "slides",
+    "presentation": "slides",
+    "board": "board",
+    "whiteboard": "board",
+    "blackboard": "board",
+    "screencast": "screencast",
+    "screen": "screencast",
+    "code": "screencast",
+    "notebook": "screencast",
+    "terminal": "screencast",
+}
+
+
+def parse_material(answer: str) -> tuple[Region | None, str | None]:
+    """`{"material": [x1, y1, x2, y2], "content": "SLIDES"}` -> (доли кадра, вид панели)."""
+    match = re.search(r"\{.*\}", answer or "", re.DOTALL)
+    if not match:
+        return None, None
+    try:
+        data = json.loads(match.group(0))
+    except ValueError:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    region = parse_box(data.get("material"))
+    if region is None:
+        return None, None
+    region = normalize_pane(region)
+    area = (region[2] - region[0]) * (region[3] - region[1])
+    if not MIN_PANE_AREA <= area <= MAX_PANE_AREA:
+        return None, None
+    content = str(data.get("content") or "").strip().lower()
+    return region, PANE_CONTENT.get(content)
+
+
+def detect_material_region(
     video: Path,
     info: MediaInfo,
     cfg: Settings,
     client: LLMClient,
     cache_dir: Path,
-) -> str:
-    """Один вызов модели на сетку кадров -> вид записи."""
+) -> tuple[Region | None, str | None]:
+    """Один кадр -> рамка панели с материалом и что на ней (для составного кадра)."""
+    frame = cache_dir / "layout_frame.png"
+    try:
+        grab_frame(video, info.duration * 0.5, frame, cfg.vision_max_width)
+    except RuntimeError as exc:
+        log.warning("не смог достать кадр для разметки панелей: %s", exc)
+        return None, None
+    prompts = Prompts(cfg.doc_language)
+    question = (
+        "Кадр составной. Где панель с учебным материалом? Ответ — JSON."
+        if cfg.doc_language != "en"
+        else "The frame is composite. Where is the pane with the teaching material? Answer with JSON."
+    )
+    try:
+        answer = client.chat(
+            [
+                {"role": "system", "content": prompts.render("material_region")},
+                {"role": "user", "content": question},
+            ],
+            images=[frame],
+            max_tokens=80,
+        )
+    except Exception as exc:  # noqa: BLE001 — без рамки работаем по всему кадру
+        log.warning("не удалось разметить панели (%s), беру кадр целиком", exc)
+        return None, None
+    region, content = parse_material(answer)
+    log.info(
+        "панель с материалом: %s, на ней %s (ответ модели: %r)",
+        region, content or "?", answer.strip()[:80],
+    )
+    return region, content
+
+
+def detect_layout(
+    video: Path,
+    info: MediaInfo,
+    cfg: Settings,
+    client: LLMClient,
+    cache_dir: Path,
+    progress: Progress | None = None,
+) -> Layout:
+    """Один вызов модели на сетку кадров -> вид записи и панель с материалом.
+
+    Если кадр составной (камера с лектором рядом со слайдами), вторым вызовом
+    на одиночном кадре модель показывает панель, которую стоит оставить.
+    """
     ensure_dir(cache_dir)
-    key = text_key(prompt_version(), cfg.llm_key(), str(video), round(info.duration))
+    key = text_key(
+        prompt_version(), cfg.vision_key(), str(video), round(info.duration), cfg.split_layout
+    )
     cache_path = cache_dir / f"kind_{key}.json"
     cached = read_json(cache_path)
     if cached:
-        return cached.get("kind", "slides")
+        region = cached.get("region")
+        return Layout(cached.get("kind", "slides"), tuple(region) if region else None)
 
     grid = sample_grid(video, info, cache_dir / "grid.jpg")
     if grid is None:
-        return "slides"
+        return Layout("slides")
 
     prompts = Prompts(cfg.doc_language)
     question = (
-        "Что показывают на этих кадрах?"
+        "Что показывают на этих кадрах и как устроен кадр? Ответ — JSON."
         if cfg.doc_language != "en"
-        else "What do these frames mostly show?"
+        else "What do these frames mostly show and how is the frame composed? Answer with JSON."
     )
     try:
         answer = client.chat(
@@ -112,13 +246,38 @@ def detect_content_kind(
                 {"role": "user", "content": question},
             ],
             images=[grid],
-            max_tokens=8,
+            max_tokens=40,
         )
     except Exception as exc:  # noqa: BLE001 — не повод останавливать разбор
         log.warning("не удалось определить вид записи (%s), считаю слайдами", exc)
-        return "slides"
+        return Layout("slides")
 
     kind = parse_kind(answer)
-    log.info("вид записи: %s (ответ модели: %r)", kind, answer.strip()[:20])
-    write_json(cache_path, {"kind": kind, "answer": answer.strip()[:40]})
-    return kind
+    log.info("вид записи: %s (ответ модели: %r)", kind, answer.strip()[:60])
+    region = None
+    if cfg.split_layout and is_split(answer):
+        region, pane_kind = detect_material_region(video, info, cfg, client, cache_dir)
+        if region and pane_kind and pane_kind != kind:
+            # вид записи по сетке — про весь кадр (там доминирует камера), а
+            # снимать будем панель, и режим съёмки должен быть про неё
+            log.info("вид записи по панели: %s вместо %s", pane_kind, kind)
+            kind = pane_kind
+    write_json(
+        cache_path,
+        {"kind": kind, "region": list(region) if region else None, "answer": answer.strip()[:80]},
+    )
+    if progress:
+        progress(1.0, f"вид записи: {kind}" + (", составной кадр" if region else ""))
+    return Layout(kind, region)
+
+
+def detect_content_kind(
+    video: Path,
+    info: MediaInfo,
+    cfg: Settings,
+    client: LLMClient,
+    cache_dir: Path,
+    progress: Progress | None = None,
+) -> str:
+    """Только вид записи — для тех, кому панель не нужна."""
+    return detect_layout(video, info, cfg, client, cache_dir, progress).kind

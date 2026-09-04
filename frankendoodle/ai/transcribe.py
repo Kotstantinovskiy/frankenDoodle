@@ -16,13 +16,16 @@ from types import MethodType
 
 from ..core.config import Settings
 from ..core.models import Segment, Transcript
-from ..core.support import require_supported_asr
 from ..core.utils import Progress, ensure_dir, ensure_lzma, read_json, run, text_key, write_json
 
 log = logging.getLogger("frankenDoodle.asr")
 
 CHUNK_TARGET = 600.0  # к чему стремимся, секунды
 CHUNK_SLACK = 60.0  # насколько готовы подвинуть разрез ради тишины
+# Сколько звука Parakeet получает за один батч. Четыре десятиминутных куска
+# дают тензор больше 2^31 элементов, и conv2d в энкодере падает с
+# «canUse32BitIndexMath» — ограничиваем не только число кусков, но и секунды.
+ASR_BATCH_SECONDS = 1500.0
 SILENCE_RE = re.compile(r"silence_(start|end):\s*([0-9.]+)")
 
 
@@ -77,6 +80,25 @@ def plan_chunks(duration: float, silences: list[tuple[float, float]]) -> list[tu
         target = cut + CHUNK_TARGET
     cuts.append(duration)
     return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
+
+
+def plan_batches(
+    spans: list[tuple[float, float]], batch_size: int, max_seconds: float = ASR_BATCH_SECONDS
+) -> list[list[int]]:
+    """Группы индексов кусков: не больше `batch_size` штук и `max_seconds` звука."""
+    batches: list[list[int]] = []
+    current: list[int] = []
+    seconds = 0.0
+    for index, (start, end) in enumerate(spans):
+        length = max(0.0, end - start)
+        if current and (len(current) >= batch_size or seconds + length > max_seconds):
+            batches.append(current)
+            current, seconds = [], 0.0
+        current.append(index)
+        seconds += length
+    if current:
+        batches.append(current)
+    return batches
 
 
 def slice_wav(wav: Path, start: float, end: float, out: Path) -> Path:
@@ -207,7 +229,7 @@ def read_wav_16k(path: Path):
     return audio, rate
 
 
-def _segments_from_timestamps(timestamps) -> list[Segment]:
+def _segments_from_timestamps(timestamps, text: str, offset: float = 0.0) -> list[Segment]:
     """Токены с таймкодами -> предложения.
 
     Форму `decoded_timestamps` transformers меняет от версии к версии, поэтому
@@ -231,15 +253,23 @@ def _segments_from_timestamps(timestamps) -> list[Segment]:
         return []
 
     segments: list[Segment] = []
-    buffer, start = "", items[0][0]
-    for _, token_end, token in items:
+    buffer, start = "", None
+    for token_start, token_end, token in items:
+        if start is None:
+            # начало предложения — первый его токен, а не конец предыдущего:
+            # иначе паузы между фразами целиком уходят следующей реплике
+            start = token_start
         buffer += token
         if token.strip().endswith((".", "!", "?", "…")):
             if buffer.strip():
-                segments.append(Segment(start=start, end=token_end, text=buffer.strip()))
-            buffer, start = "", token_end
-    if buffer.strip():
-        segments.append(Segment(start=start, end=items[-1][1], text=buffer.strip()))
+                segments.append(
+                    Segment(start=offset + start, end=offset + token_end, text=buffer.strip())
+                )
+            buffer, start = "", None
+    if buffer.strip() and start is not None:
+        segments.append(
+            Segment(start=offset + start, end=offset + items[-1][1], text=buffer.strip())
+        )
     return segments
 
 
@@ -256,7 +286,7 @@ def _transcribe_parakeet_torch(wav: Path, cfg: Settings) -> tuple[list[Segment],
         text = text[0] if text else ""
     if stamps and isinstance(stamps[0], list):
         stamps = stamps[0]
-    segments = _segments_from_timestamps(stamps)
+    segments = _segments_from_timestamps(stamps, text)
     if not segments and str(text).strip():
         log.warning("parakeet: таймкоды не разобраны, кладу кусок одной репликой")
         segments = [Segment(start=0.0, end=len(audio) / rate, text=str(text).strip())]
@@ -287,13 +317,16 @@ def _transcribe_parakeet_torch_batch(
         texts = [texts]
     else:
         texts = list(texts)
-    timestamp_groups = list(timestamps or [])
+    if len(wavs) == 1 and timestamps and not isinstance(timestamps[0], list):
+        timestamp_groups = [timestamps]
+    else:
+        timestamp_groups = list(timestamps or [])
 
     results: list[tuple[list[Segment], str | None]] = []
     for i, audio in enumerate(audios):
         text = texts[i] if i < len(texts) else ""
         stamps = timestamp_groups[i] if i < len(timestamp_groups) else []
-        segments = _segments_from_timestamps(stamps)
+        segments = _segments_from_timestamps(stamps, text)
         if not segments and str(text).strip():
             # таймкоды не разобрались — отдаём кусок целиком; привязка к слайдам
             # станет грубее, но текст не теряется
@@ -341,12 +374,7 @@ def transcribe(
     chunks = plan_chunks(duration, silences)
     log.info("расшифровка %d кусками", len(chunks))
 
-    name = "parakeet"
-    try:
-        require_supported_asr(name)
-    except ValueError as exc:
-        raise RuntimeError(str(exc)) from exc
-    log.info("расшифровка бэкендом %s (%s)", name, cfg.asr_model_id)
+    log.info("расшифровка Parakeet (%s)", cfg.asr_model_id)
     all_segments: list[Segment] = []
     language: str | None = cfg.language
 
@@ -368,12 +396,29 @@ def transcribe(
     use_torch_batch = (
         batch_size > 1 and parakeet_runtime() == "torch"
     )
-    for offset in range(0, len(pending), batch_size if use_torch_batch else 1):
-        batch = pending[offset : offset + (batch_size if use_torch_batch else 1)]
-        if use_torch_batch:
-            decoded = _transcribe_parakeet_torch_batch([job[3] for job in batch], cfg)
+    batches = plan_batches(
+        [(job[1], job[2]) for job in pending], batch_size if use_torch_batch else 1
+    )
+    done_chunks = len(chunks) - len(pending)
+    for batch_index, indices in enumerate(batches):
+        batch = [pending[j] for j in indices]
+        if progress:
+            progress(
+                done_chunks / max(1, len(chunks)),
+                f"распознавание {done_chunks}/{len(chunks)} кусков",
+            )
+        if use_torch_batch and len(batch) > 1:
+            try:
+                decoded = _transcribe_parakeet_torch_batch([job[3] for job in batch], cfg)
+            except RuntimeError as exc:
+                # индексация или память не сошлись — по одному куску надёжнее
+                log.warning("батч из %d кусков не прошёл (%s), считаю по одному", len(batch), exc)
+                decoded = [_transcribe_parakeet_torch(job[3], cfg) for job in batch]
+        elif use_torch_batch:
+            decoded = [_transcribe_parakeet_torch(batch[0][3], cfg)]
         else:
             decoded = [_transcribe_parakeet(batch[0][3], cfg)]
+        done_chunks += len(batch)
         for (i, start, _end, piece, cache_path), (segs, lang) in zip(batch, decoded):
             language = lang or language
             shifted = [

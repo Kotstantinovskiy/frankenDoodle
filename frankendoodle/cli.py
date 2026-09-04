@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .ai import prompting
 from .core import languages
-from .core.config import Settings
+from .core.config import DEFAULT_HF_MODEL, Settings
 from .core.support import require_supported_llm, support_lines
 from .core.utils import fmt_duration
 from .pipeline import STAGES, run_pipeline
@@ -29,7 +29,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, default=None, help="куда положить результат")
     p.add_argument("--backend", choices=["ollama", "mlx", "cuda", "vllm"], default="ollama")
     p.add_argument("--model", default=None, help="переопределить модель LLM")
-    p.add_argument("--fp16", action="store_true", help="cuda: грузить веса в bf16, а не в 4 бита")
+    p.add_argument(
+        "--precision",
+        choices=["4bit", "8bit", "bf16"],
+        default="4bit",
+        help="cuda: точность весов (4bit — bitsandbytes NF4, 8bit — LLM.int8, bf16 — как есть)",
+    )
+    p.add_argument("--fp16", action="store_true", help=argparse.SUPPRESS)  # старое имя --precision bf16
     p.add_argument(
         "--device",
         default=None,
@@ -43,7 +49,10 @@ def _parser() -> argparse.ArgumentParser:
         help="OpenAI-совместимый endpoint vLLM",
     )
     p.add_argument(
-        "--llm-concurrency", type=int, default=1, help="одновременных разделов для vLLM"
+        "--llm-concurrency",
+        type=int,
+        default=1,
+        help="одновременных запросов к модели (разделы для vLLM, потоки чистки кадров)",
     )
     p.add_argument(
         "--asr-batch-size", type=int, default=1, help="кусков Parakeet в одном GPU-батче"
@@ -76,6 +85,17 @@ def _parser() -> argparse.ArgumentParser:
         help="сколько речи в одном разделе, знаков (~845 знаков ≈ минута речи)",
     )
     p.add_argument("--pdf-engine", choices=["auto", "latex", "reportlab"], default="auto")
+    p.add_argument(
+        "--keep-camera-pane",
+        action="store_true",
+        help="составной кадр (камера рядом со слайдами) не резать: оставлять кадр целиком",
+    )
+    p.add_argument(
+        "--capture-mode",
+        choices=["auto", "slides", "board", "screencast"],
+        default="auto",
+        help="что на экране: колода слайдов, доска или экран с кодом (auto — спросить модель)",
+    )
     p.add_argument(
         "--no-llm-dedup", action="store_true", help="не сверять похожие слайды моделью"
     )
@@ -111,7 +131,8 @@ def _print_languages() -> None:
         mark = "промпт на этом языке" if lang.code in native else "английский промпт"
         print(f"  {lang.code:<4} {lang.native:<12} — {mark}")
     print("\nЯзык лекции (--language), плюс '' для автоопределения:")
-    codes = "  ".join(f"{l.code} {l.native}" for l in languages.SPEECH_LANGUAGES)
+    # ровно тот список, что принимает --language: остальные языки Parakeet не знает
+    codes = "  ".join(f"{l.code} {l.native}" for l in languages.PARAKEET_LANGUAGES)
     print("  " + codes)
 
 
@@ -144,9 +165,9 @@ def main(argv: list[str] | None = None) -> int:
         language=args.language or None,
         doc_language=args.doc_language,
         detail=args.detail,
-        target_section_chars=args.section_chars,
-        min_section_chars=max(300, args.section_chars // 8),
         pdf_engine=args.pdf_engine,
+        capture_mode=args.capture_mode,
+        split_layout=not args.keep_camera_pane,
         llm_dedup=not args.no_llm_dedup,
         clean_slides=args.clean_slides,
         mask_live_video=not args.no_live_mask,
@@ -156,9 +177,11 @@ def main(argv: list[str] | None = None) -> int:
         llm_concurrency=max(1, args.llm_concurrency),
         asr_batch_size=max(1, args.asr_batch_size),
     )
-    cfg.hf_load_4bit = not args.fp16 if args.backend == "cuda" else False
-    if args.backend == "vllm":
-        cfg.hf_load_8bit = False
+    cfg.apply_section_chars(args.section_chars)
+    if args.backend == "cuda":
+        cfg.set_hf_precision("bf16" if args.fp16 else args.precision)
+    else:
+        cfg.set_hf_precision("bf16")  # квантизация есть только у локальной CUDA-загрузки
     if args.device:
         cfg.hf_device = cfg.asr_device = cfg.sam_device = args.device
     if args.asr_device:
@@ -172,6 +195,11 @@ def main(argv: list[str] | None = None) -> int:
             cfg.mlx_model = args.model
         else:
             cfg.hf_model = args.model
+    if args.backend in ("cuda", "vllm") and not cfg.hf_model:
+        _parser().error(
+            f"для --backend {args.backend} нужна модель: --model <репозиторий>, "
+            f"например --model {DEFAULT_HF_MODEL} (см. `uv run hf download`)"
+        )
     try:
         require_supported_llm(cfg.llm_model_id)
     except ValueError as exc:

@@ -36,21 +36,6 @@ def test_paren_math_form():
     assert [r.text for r in runs if r.math] == ["x^2"]
 
 
-def test_display_math_with_trailing_text_keeps_the_rest_of_the_document():
-    """Закрывающий `$$` посреди строки раньше «съедал» весь остаток конспекта."""
-    blocks = parse_markdown("$$x = y$$ откуда следует\n\nвторой абзац")
-    assert [type(b) for b in blocks] == [MathBlock, Paragraph, Paragraph]
-    assert blocks[0].latex == "x = y"
-    assert "откуда следует" in "".join(r.text for r in blocks[1].runs)
-    assert "второй абзац" in "".join(r.text for r in blocks[2].runs)
-
-
-def test_bracket_delimiters_inside_code_fence_stay_literal():
-    blocks = parse_markdown('```python\nvalue = r"\\["\n```\n')
-    assert [type(b) for b in blocks] == [CodeBlock]
-    assert blocks[0].text == 'value = r"\\["'
-
-
 def test_display_math_block_multiline():
     blocks = parse_markdown("текст\n\n$$\na = b \\\\\nc = d\n$$\n\nещё")
     kinds = [type(b) for b in blocks]
@@ -175,3 +160,46 @@ def test_bold_sentence_stays_a_paragraph():
 def test_long_bold_line_stays_a_paragraph():
     blocks = parse_markdown("**" + "очень длинный жирный текст " * 5 + "**")
     assert isinstance(blocks[0], Paragraph)
+
+
+def test_row_spacing_inside_matrix_is_not_a_display_bracket():
+    blocks = parse_markdown("$$\\begin{pmatrix} a \\\\[2pt] b \\end{pmatrix}$$")
+    assert blocks == [MathBlock("\\begin{pmatrix} a \\\\[2pt] b \\end{pmatrix}")]
+
+
+def test_brackets_inside_code_block_are_left_alone():
+    blocks = parse_markdown("```python\nre.sub(r'\\[', '', s)\n```")
+    assert blocks == [CodeBlock("re.sub(r'\\[', '', s)", "python")]
+
+
+def test_display_math_at_line_start_with_a_tail():
+    blocks = parse_markdown("$$x = 1$$, где $x$ — значение.\n\nДалее текст.")
+    assert blocks[0] == MathBlock("x = 1")
+    assert isinstance(blocks[1], Paragraph)
+    assert "".join(r.text for r in blocks[1].runs).startswith(", где")
+    assert isinstance(blocks[2], Paragraph)
+
+
+def test_text_after_closing_display_marker_is_kept():
+    blocks = parse_markdown("$$\nE = mc^2\n$$ — формула Эйнштейна.")
+    assert blocks[0] == MathBlock("E = mc^2")
+    assert isinstance(blocks[1], Paragraph)
+    assert "Эйнштейна" in "".join(r.text for r in blocks[1].runs)
+
+
+def test_pipe_inside_table_formula_is_not_a_separator():
+    blocks = parse_markdown("| $|x|$ | модуль |\n|---|---|\n| $\\|w\\|$ | норма |")
+    table = blocks[0]
+    assert isinstance(table, TableBlock)
+    assert [r.text for r in table.header[0]] == ["|x|"]
+    assert [r.text for r in table.header[1]] == ["модуль"]
+    assert [r.text for r in table.rows[0][0]] == ["\\|w\\|"]
+    assert [r.text for r in table.rows[0][1]] == ["норма"]
+
+
+def test_two_space_continuation_stays_in_the_list_item():
+    blocks = parse_markdown("- пункт первый, который\n  продолжается тут\n- второй")
+    assert len(blocks) == 1
+    assert isinstance(blocks[0], ListBlock)
+    assert len(blocks[0].items) == 2
+    assert "продолжается" in "".join(r.text for r in blocks[0].items[0].runs)

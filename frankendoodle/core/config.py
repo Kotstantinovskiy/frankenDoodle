@@ -10,6 +10,7 @@ from pathlib import Path
 
 DEFAULT_OLLAMA_MODEL = "qwen3.6:35b-a3b"
 DEFAULT_MLX_MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit"
+DEFAULT_HF_MODEL = "Qwen/Qwen3.6-35B-A3B"
 DEFAULT_PARAKEET = "mlx-community/parakeet-tdt-0.6b-v3"
 DEFAULT_PARAKEET_HF = "nvidia/parakeet-tdt-0.6b-v3"  # те же веса для transformers
 DEFAULT_SAM2 = "facebook/sam2.1-hiera-tiny"
@@ -98,10 +99,15 @@ class Settings:
     # запись экрана почти всегда приезжает в чёрной рамке — она съедает
     # место в PDF и токены при отправке слайда модели
     crop_borders: bool = True
+    # Составной кадр (камера с лектором рядом со слайдами): при автоопределении
+    # режима модель показывает панель с материалом, остальное вырезается
+    split_layout: bool = True
 
     # ---------- Разбиение на разделы ----------
     target_section_chars: int = 5500
-    min_section_chars: int = 700
+    # огрызок в ~700 знаков нормален для раздела на 5500 и явно лишний для 12000,
+    # поэтому минимум считается от цели: см. `apply_section_chars`
+    min_section_chars: int = max(300, 5500 // 8)
     max_slides_per_section: int = 3
 
     # ---------- Документ ----------
@@ -150,6 +156,16 @@ class Settings:
             return "int4"
         return "bf16"
 
+    def apply_section_chars(self, target: int) -> None:
+        """Размер раздела и согласованный с ним минимальный «огрызок»."""
+        self.target_section_chars = int(target)
+        self.min_section_chars = max(300, int(target) // 8)
+
+    def set_hf_precision(self, precision: str) -> None:
+        """Точность весов CUDA-бэкенда: 4bit | 8bit | bf16."""
+        self.hf_load_4bit = precision == "4bit"
+        self.hf_load_8bit = precision == "8bit"
+
     # Ключи кэша: меняем только то, что реально влияет на конкретный этап,
     # чтобы правка температуры не заставляла заново транскрибировать 3 часа.
     @property
@@ -157,14 +173,9 @@ class Settings:
         return self.parakeet_model
 
     def asr_key(self) -> str:
-        return _key(
-            [
-                "parakeet",
-                self.parakeet_model,
-                self.language,
-                self.asr_device,
-            ]
-        )
+        # Язык Parakeet как подсказку не получает, а видеокарта решает только,
+        # где считать, а не что получится — их в ключе нет.
+        return _key(["parakeet", self.parakeet_model])
 
     def slides_key(self) -> str:
         return _key(
@@ -183,11 +194,6 @@ class Settings:
                 self.board_interval,
                 self.screencast_interval,
                 self.person_removal,
-                self.clean_window,
-                self.clean_samples,
-                self.sam_model,
-                self.sam_device,
-                self.sam_mask_dilation,
                 self.stabilise_camera,
                 self.board_target_frames,
                 self.camera_tolerance,
@@ -222,7 +228,12 @@ class Settings:
             ]
         )
 
-    def llm_key(self) -> str:
+    def vision_key(self) -> str:
+        """Ключ визуальных вызовов (сверка слайдов, вид записи).
+
+        От `llm_key` отличается тем, что не зависит от подробности конспекта:
+        переключение «Подробность» не должно заставлять заново сверять слайды.
+        """
         return _key(
             [
                 self.llm_backend,
@@ -233,9 +244,11 @@ class Settings:
                 self.vision_max_width,
                 self.hf_quantization,
                 self.doc_language,
-                self.detail,
             ]
         )
+
+    def llm_key(self) -> str:
+        return _key([self.vision_key(), self.detail])
 
 
 def _key(parts: list) -> str:

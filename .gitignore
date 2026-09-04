@@ -2,13 +2,14 @@
 .venv/
 .venv-vllm/
 .pytest_cache/
+__pycache__/
+*.egg-info/
+dist/
+build/
+.streamlit/secrets.toml
 
 data/**
 runs/**
 pdf_results/**
 experiments/**
-
-__pycache__/**
-frankendoodle/__pycache__/**
-*/__pycache__/**
-**/__pycache__/**
+robotics_course_pdfs/**

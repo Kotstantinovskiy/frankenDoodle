@@ -10,14 +10,10 @@ from frankendoodle.ai.dedup_llm import (
     compose_sheet,
     deduplicate_with_llm,
     merge_slides,
+    parse_groups,
     parse_review,
 )
 from frankendoodle.core.models import Slide
-
-
-def groups_of(answer: str, count: int) -> list[tuple[list[int], int]]:
-    """Только группы: отбраковка кадров проверяется отдельными тестами."""
-    return parse_review(answer, count)[0]
 
 
 def make_slides(tmp_path: Path, count: int) -> list[Slide]:
@@ -73,38 +69,38 @@ def test_sheet_survives_a_single_frame(tmp_path: Path):
 # --------------------------------------------------------------------------- #
 # Разбор ответа
 # --------------------------------------------------------------------------- #
-def test_group_parsing_reads_json():
-    groups = groups_of('{"groups": [{"same": [1, 2], "keep": 2}, {"same": [3], "keep": 3}]}', 3)
+def test_parse_groups_reads_json():
+    groups = parse_groups('{"groups": [{"same": [1, 2], "keep": 2}, {"same": [3], "keep": 3}]}', 3)
     assert groups == [([1, 2], 2), ([3], 3)]
 
 
-def test_group_parsing_survives_markdown_and_chatter():
+def test_parse_groups_survives_markdown_and_chatter():
     raw = 'Конечно! Вот результат:\n```json\n{"groups": [{"same": [1,2,3], "keep": 3}]}\n```'
-    assert groups_of(raw, 3) == [([1, 2, 3], 3)]
+    assert parse_groups(raw, 3) == [([1, 2, 3], 3)]
 
 
-def test_group_parsing_accepts_bare_lists():
-    assert groups_of('{"groups": [[1, 2], [3]]}', 3) == [([1, 2], 2), ([3], 3)]
+def test_parse_groups_accepts_bare_lists():
+    assert parse_groups('{"groups": [[1, 2], [3]]}', 3) == [([1, 2], 2), ([3], 3)]
 
 
 def test_missing_frames_become_singletons():
     """Потерять слайд хуже, чем не склеить дубль."""
-    assert groups_of('{"groups": [{"same": [1], "keep": 1}]}', 3) == [
+    assert parse_groups('{"groups": [{"same": [1], "keep": 1}]}', 3) == [
         ([1], 1), ([2], 2), ([3], 3),
     ]
 
 
 def test_frame_mentioned_twice_lands_in_one_group_only():
-    groups = groups_of('{"groups": [{"same": [1,2], "keep": 2}, {"same": [2,3], "keep": 3}]}', 3)
+    groups = parse_groups('{"groups": [{"same": [1,2], "keep": 2}, {"same": [2,3], "keep": 3}]}', 3)
     assert groups == [([1, 2], 2), ([3], 3)]
 
 
 def test_out_of_range_numbers_are_ignored():
-    assert groups_of('{"groups": [{"same": [1, 9], "keep": 9}]}', 2) == [([1], 1), ([2], 2)]
+    assert parse_groups('{"groups": [{"same": [1, 9], "keep": 9}]}', 2) == [([1], 1), ([2], 2)]
 
 
 def test_garbage_answer_keeps_every_frame():
-    assert groups_of("не знаю", 3) == [([1], 1), ([2], 2), ([3], 3)]
+    assert parse_groups("не знаю", 3) == [([1], 1), ([2], 2), ([3], 3)]
 
 
 def test_review_discards_only_explicit_non_material_frames():
@@ -116,7 +112,7 @@ def test_review_discards_only_explicit_non_material_frames():
 
 
 def test_keep_outside_the_group_falls_back_to_the_last():
-    assert groups_of('{"groups": [{"same": [1, 2], "keep": 7}]}', 2) == [([1, 2], 2)]
+    assert parse_groups('{"groups": [{"same": [1, 2], "keep": 7}]}', 2) == [([1, 2], 2)]
 
 
 # --------------------------------------------------------------------------- #
@@ -271,6 +267,12 @@ def test_window_size_is_part_of_the_dedup_key():
 def test_window_size_does_not_invalidate_the_summaries():
     """Размер окна меняет сверку слайдов, но не конспект."""
     assert Settings(llm_dedup_window=4).llm_key() == Settings(llm_dedup_window=6).llm_key()
+
+
+def test_detail_level_does_not_invalidate_visual_review():
+    assert Settings(detail="brief").vision_key() == Settings(detail="detailed").vision_key()
+    assert Settings(detail="brief").llm_key() != Settings(detail="detailed").llm_key()
+    assert Settings(doc_language="ru").vision_key() != Settings(doc_language="en").vision_key()
 
 
 def test_single_slide_is_returned_untouched(tmp_path: Path):

@@ -17,6 +17,7 @@ import streamlit as st
 from frankendoodle.ai import hfcache
 from frankendoodle.core import languages, library
 from frankendoodle.core.config import (
+    DEFAULT_HF_MODEL,
     DEFAULT_MLX_MODEL,
     DEFAULT_OLLAMA_MODEL,
     Settings,
@@ -38,13 +39,15 @@ st.set_page_config(page_title="frankenDoodle", page_icon="🎓", layout="wide")
 STAGE_WEIGHTS = {
     "probe": 0.01,
     "audio": 0.03,
-    "asr": 0.33,
-    "slides": 0.18,
-    "dedup": 0.09,
+    "asr": 0.31,
+    "slides": 0.16,
+    "clean": 0.05,
+    "dedup": 0.08,
     "summary": 0.31,
     "digest": 0.03,
     "render": 0.02,
 }
+assert set(STAGE_WEIGHTS) == {stage for stage, _ in STAGES}, "веса прогресса разошлись с этапами"
 STAGE_TITLES = dict(STAGES)
 
 ASR_CAPTION = (
@@ -173,8 +176,13 @@ def sidebar() -> Settings:
             options = sorted({DEFAULT_OLLAMA_MODEL, *installed} | chosen_supported)
             index = options.index(DEFAULT_OLLAMA_MODEL) if DEFAULT_OLLAMA_MODEL in options else 0
             cfg.ollama_model = st.selectbox("Модель", options, index=index, key="ollama_model")
-            if not installed:
+            if not installed_all:
                 st.warning("Ollama не отвечает. Запустите приложение Ollama.")
+            elif not installed:
+                st.warning(
+                    "Ollama отвечает, но поддерживаемых моделей в ней нет:\n\n"
+                    f"`ollama pull {DEFAULT_OLLAMA_MODEL}`"
+                )
             elif cfg.ollama_model not in installed:
                 st.warning(f"Модель не скачана:\n\n`ollama pull {cfg.ollama_model}`")
             if unsupported:
@@ -204,7 +212,7 @@ def sidebar() -> Settings:
                 st.warning(
                     "В кэше Hugging Face нет поддерживаемых мультимодальных моделей. "
                     "Скачайте и обновите страницу:\n\n"
-                    "`uv run hf download Qwen/Qwen3.6-35B-A3B`"
+                    f"`uv run hf download {DEFAULT_HF_MODEL}`"
                 )
             if unsupported:
                 st.caption(
@@ -219,17 +227,26 @@ def sidebar() -> Settings:
                     "нужна, когда хочется гонять несколько видео параллельно — по процессу "
                     "на карту.",
                 )
-                cfg.hf_load_4bit = st.checkbox(
-                    "Грузить в 4 бита", value=True,
-                    help="35B в bf16 требует ~70 ГБ VRAM, в 4 битах — около 20. "
-                         "Нужен bitsandbytes; без него веса пойдут в bf16.",
+                cfg.set_hf_precision(
+                    st.radio(
+                        "Точность весов",
+                        ["4bit", "8bit", "bf16"],
+                        horizontal=True,
+                        format_func={"4bit": "4 бита", "8bit": "8 бит", "bf16": "bf16"}.get,
+                        help="35B в bf16 требует ~70 ГБ VRAM, в 8 битах — около 35, "
+                             "в 4 — около 20. Для 4 и 8 бит нужен bitsandbytes; "
+                             "без него веса пойдут в bf16.",
+                        key="hf_precision",
+                    )
                 )
             else:
-                cfg.hf_load_4bit = False
-                cfg.hf_load_8bit = False
+                cfg.set_hf_precision("bf16")
                 cfg.vllm_base_url = st.text_input("Endpoint vLLM", cfg.vllm_base_url)
-                cfg.llm_concurrency = st.slider("Параллельных разделов", 1, 8, 4)
-            st.caption(f"Кэш: `{hfcache.cache_root()}`")
+                cfg.llm_concurrency = st.slider(
+                    "Параллельных разделов", 1, 8, Settings.llm_concurrency
+                )
+            if cfg.llm_backend == "cuda":
+                st.caption(f"Кэш: `{hfcache.cache_root()}`")
 
         st.caption("Слайды всегда передаются мультимодальной модели картинками.")
         cfg.thinking = st.checkbox(
@@ -255,8 +272,7 @@ def sidebar() -> Settings:
                  "(время растёт примерно во столько же раз).",
             key="section_chars",
         )
-        # огрызок в 700 знаков нормален для раздела на 5500 и явно лишний для 12000
-        cfg.min_section_chars = max(300, cfg.target_section_chars // 8)
+        cfg.apply_section_chars(cfg.target_section_chars)
         cfg.num_ctx = st.select_slider(
             "Контекст модели", options=[8192, 16384, 32768, 65536], value=32768
         )
@@ -277,7 +293,7 @@ def sidebar() -> Settings:
                 "На Apple Silicon этот выбор не нужен — там MLX. На Linux с NVIDIA "
                 "распознавание можно увести на отдельную карту от модели конспекта.",
             )
-            cfg.asr_batch_size = st.slider("Кусков в GPU-батче", 1, 8, 4)
+            cfg.asr_batch_size = st.slider("Кусков в GPU-батче", 1, 8, Settings.asr_batch_size)
 
         speech_codes = [None] + [lang.code for lang in languages.PARAKEET_LANGUAGES]
         cfg.language = st.selectbox(
@@ -287,12 +303,9 @@ def sidebar() -> Settings:
             format_func=lambda code: "определить автоматически"
             if code is None
             else f"{languages.native_name(code)} ({code})",
-            help="То, на чём говорит лектор. Указанный язык распознаётся точнее, "
-                 "чем автоопределение, особенно на первых секундах записи.",
+            help="То, на чём говорит лектор. Parakeet определяет язык сам, подсказку "
+                 "не принимает; выбор только записывается в метаданные конспекта.",
             key="speech_language",
-        )
-        st.caption(
-            "Parakeet определяет язык сам; выбор сохраняется в метаданных конспекта."
         )
 
         doc_codes = [lang.code for lang in languages.DOCUMENT_LANGUAGES]
@@ -323,6 +336,13 @@ def sidebar() -> Settings:
             key="capture_mode",
         )
         st.caption(CAPTURE_CAPTIONS[cfg.capture_mode])
+        if cfg.capture_mode == "auto":
+            cfg.split_layout = st.checkbox(
+                "Вырезать панель с камерой", value=True,
+                help="Если кадр склеен из камеры с лектором и презентации, модель "
+                     "покажет панель с материалом, и в конспект пойдёт только она. "
+                     "Ещё один вызов модели на всю запись.",
+            )
 
         if cfg.capture_mode == "board":
             cfg.board_interval = st.slider(
@@ -520,7 +540,7 @@ def show_library(cfg: Settings) -> None:
             with right:
                 if record.has_output:
                     if st.button("Открыть", key=f"open_{key}", width="stretch"):
-                        st.session_state["result"] = library.load_result(record)
+                        st.session_state["result"] = library.load_result(record, cfg)
                         st.rerun()
                 else:
                     st.caption("файлы не найдены")
@@ -553,9 +573,9 @@ def pick_video(cfg: Settings) -> Path | None:
         )
         if raw.strip():
             path = Path(raw.strip().strip("'\"")).expanduser()
-            if path.exists():
+            if path.is_file():
                 return path
-            st.error("Файл не найден")
+            st.error("Файл не найден" if not path.exists() else "Это папка, а не видеофайл")
 
     with tab_upload:
         uploaded = st.file_uploader(
@@ -721,6 +741,7 @@ def run(video: Path, cfg: Settings) -> None:
         f"движок PDF: {result.engine}"
     )
     st.session_state["result"] = result
+    st.session_state["cfg"] = cfg
 
 
 def show_result() -> None:
