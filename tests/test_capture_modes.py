@@ -272,13 +272,17 @@ def test_layout_detection_asks_for_the_pane_only_on_split_frames(tmp_path, monke
     info = MediaInfo("v.mp4", 100.0, 1920, 1080, 25.0, True, True)
 
     client = LayoutClient(
-        ['{"kind": "BOARD", "layout": "SPLIT"}', '{"material": [400, 0, 1000, 1000], "content": "SLIDES"}']
+        [
+            '{"kind": "BOARD", "layout": "SPLIT"}',
+            '{"material": [400, 0, 1000, 1000], "content": "SLIDES"}',
+            "DROP",  # в отрезаемой части материала нет — резать можно
+        ]
     )
     layout = content.detect_layout(Path("v.mp4"), info, Settings(), client, tmp_path / "kind")
     # по сетке доминирует камера с доской, но снимать будем панель со слайдами
     assert layout.kind == "slides" and layout.mode == "slides"
     assert layout.region == (0.4, 0.0, 1.0, 1.0)
-    assert len(client.calls) == 2
+    assert len(client.calls) == 3
 
     # второй раз — из кэша, без вызовов модели
     again = content.detect_layout(Path("v.mp4"), info, Settings(), LayoutClient([]), tmp_path / "kind")
@@ -336,3 +340,31 @@ def test_extract_slides_keeps_only_the_material_pane(tmp_path, monkeypatch):
         assert img.size == (200, 200)
         assert img.getpixel((10, 10)) == (250, 250, 250)  # камеры слева больше нет
     assert result[0].crop == (200, 0, 400, 200)
+
+
+def test_pane_is_kept_whole_when_the_dropped_part_has_material(tmp_path, monkeypatch):
+    """Замер на настоящей записи: модель уверенно отдавала правую половину и
+    content SLIDES, отрезая доску с написанным от руки. Правка промпта её не
+    переубедила, поэтому спрашиваем отдельно про то, что выбрасывается."""
+    grid = tmp_path / "grid.jpg"
+    Image.new("RGB", (64, 64)).save(grid)
+    monkeypatch.setattr(content, "sample_grid", lambda *a, **k: grid)
+
+    def grab(video, t, out_png, max_width=1600):
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 64)).save(out_png)
+        return out_png
+
+    monkeypatch.setattr(content, "grab_frame", grab)
+    info = MediaInfo("v.mp4", 100.0, 1920, 1080, 25.0, True, True)
+    client = LayoutClient(
+        [
+            '{"kind": "BOARD", "layout": "SPLIT"}',
+            '{"material": [480, 0, 1000, 1000], "content": "SLIDES"}',
+            "KEEP",  # слева доска с формулами — резать нельзя
+        ]
+    )
+
+    layout = content.detect_layout(Path("v.mp4"), info, Settings(), client, tmp_path / "kind")
+    assert layout.region is None  # кадр берём целиком
+    assert len(client.calls) == 3

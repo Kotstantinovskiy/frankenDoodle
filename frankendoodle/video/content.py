@@ -22,7 +22,7 @@ from ..core.config import Settings
 from ..core.models import MediaInfo
 from ..core.utils import Progress, ensure_dir, read_json, text_key, write_json
 from .cleanup import parse_box
-from .media import Region, grab_frame
+from .media import Region, grab_frame, region_to_box
 
 log = logging.getLogger("frankenDoodle.content")
 
@@ -203,7 +203,67 @@ def detect_material_region(
         "панель с материалом: %s, на ней %s (ответ модели: %r)",
         region, content or "?", answer.strip()[:80],
     )
+    if region and not dropped_pane_is_junk(frame, region, client, cfg, cache_dir):
+        return None, None
     return region, content
+
+
+def _keeps_material(answer: str) -> bool:
+    text = (answer or "").strip().upper()
+    if "DROP" in text or "НЕТ" in text:
+        return False
+    return "KEEP" in text or "ЕСТЬ" in text
+
+
+def dropped_pane_is_junk(
+    frame: Path, region: Region, client: LLMClient, cfg: Settings, cache_dir: Path
+) -> bool:
+    """Проверяет отрезаемую часть кадра: нет ли материала и на ней.
+
+    Одного вопроса «где панель с материалом» мало. Замер на составном кадре
+    (камера с доской слева, слайд справа): модель уверенно отдавала правую
+    половину и содержимое SLIDES, отрезая доску с написанным от руки, — и
+    правка промпта её не переубедила. Поэтому смотрим не на то, что модель
+    выбрала, а на то, что она выбрасывает: если там есть материал, резать
+    нельзя вовсе.
+    """
+    from PIL import Image
+
+    with Image.open(frame) as img:
+        rgb = img.convert("RGB")
+        box = region_to_box(region, rgb.width, rgb.height)
+        # берём самый широкий отрезаемый кусок — слева или справа от панели
+        left, right = box[0], rgb.width - box[2]
+        if max(left, right) < 0.08 * rgb.width:
+            return True  # отрезаем полоску, там материалу не поместиться
+        crop = (0, 0, box[0], rgb.height) if left >= right else (box[2], 0, rgb.width, rgb.height)
+        piece = cache_dir / "dropped_pane.png"
+        rgb.crop(crop).save(piece)
+
+    prompts = Prompts(cfg.doc_language)
+    question = (
+        "Есть ли на этом куске учебный материал? Одно слово."
+        if cfg.doc_language != "en"
+        else "Does this piece carry teaching material? One word."
+    )
+    try:
+        answer = client.chat(
+            [
+                {"role": "system", "content": prompts.render("dropped_pane")},
+                {"role": "user", "content": question},
+            ],
+            images=[piece],
+            max_tokens=8,
+        )
+    except Exception as exc:  # noqa: BLE001 — не смогли спросить, значит не режем
+        log.warning("не смог проверить отрезаемую панель (%s), беру кадр целиком", exc)
+        return False
+    keeps = _keeps_material(answer)
+    log.info(
+        "в отрезаемой части материал: %s (ответ модели: %r)",
+        "есть" if keeps else "нет", answer.strip()[:40],
+    )
+    return not keeps
 
 
 def detect_layout(
