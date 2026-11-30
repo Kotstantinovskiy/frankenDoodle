@@ -1,8 +1,4 @@
-"""frankenDoodle — локальная суммаризация видеолекций в PDF.
-
-Parakeet для речи, Gemma 4 или Qwen 3.6 для конспекта; слайды берутся прямо
-с экрана и дедуплицируются. Всё считается на машине, наружу ничего не уходит.
-"""
+"""frankenDoodle — lecture video to Markdown, LaTeX, and PDF via local Parakeet ASR and an agent skill."""
 
 from .core import LectureDoc, Section, Settings, Slide, Transcript
 

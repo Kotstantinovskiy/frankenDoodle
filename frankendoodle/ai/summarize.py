@@ -1,4 +1,4 @@
-"""Map-reduce по лекции: разделы -> конспекты разделов -> шапка документа."""
+"""Section splitting, semantic plan slicing, answer parsing, and document assembly."""
 
 from __future__ import annotations
 
@@ -6,40 +6,182 @@ import bisect
 import logging
 import re
 from pathlib import Path
-from typing import Callable
 
 from ..core.config import Settings
 from ..core.models import LectureDoc, Section, Slide, Transcript
-from ..core.utils import Progress, ensure_dir, fmt_duration, fmt_ts, read_json, text_key, write_json
-from ..render.slide_placement import normalize_slide_markers, remove_slide_markers
-from .llm import LLMClient, supports_vision
-from .prompting import Prompts, prompt_version
+from ..core.utils import fmt_ts
+from ..render.slide_placement import remove_slide_markers
 
 log = logging.getLogger("frankenDoodle.summarize")
 
 TITLE_RE = re.compile(r"^\s*(?:TITLE|ЗАГОЛОВОК)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
-MAX_DIGEST_CHARS = 30_000
+DEFAULT_FULL_DIGEST_MAX_CHARS = 180_000
+
+
+def _parse_timestamp_seconds(value: object) -> float:
+    """Accept float/int seconds or `MM:SS` / `H:MM:SS` strings."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if ":" in stripped:
+            parts = [float(part) for part in stripped.split(":")]
+            if len(parts) == 2:
+                return parts[0] * 60.0 + parts[1]
+            if len(parts) == 3:
+                return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+        return float(stripped)
+    raise ValueError(f"Invalid timestamp value: {value!r}")
 
 
 # --------------------------------------------------------------------------- #
-# Разбиение на разделы
+# Semantic planning helpers (full transcript + slide timeline)
+# --------------------------------------------------------------------------- #
+def build_plan_transcript(
+    transcript: Transcript,
+    slides: list[Slide],
+    *,
+    timestamp_step: float = 30.0,
+) -> str:
+    """Format the full lecture transcript with inline slide markers and periodic timestamps."""
+    lines: list[str] = []
+    if slides:
+        lines.append("=== SLIDES TIMELINE ===")
+        for slide in slides:
+            spans = ", ".join(
+                f"{fmt_ts(start, True)}-{fmt_ts(end, True)}" for start, end in slide.occurrences
+            )
+            lines.append(f"SLIDE {slide.index}: {spans} ({round(slide.start)}s-{round(slide.end)}s)")
+        lines.append("")
+
+    events: list[tuple[float, int, str]] = []
+    for slide in slides:
+        for start, _end in slide.occurrences:
+            events.append((start, 0, f"[SLIDE {slide.index} @ {fmt_ts(start, True)} ({round(start)}s)]"))
+    for segment in transcript.segments:
+        text = segment.text.strip()
+        if text:
+            events.append((segment.start, 1, text))
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    lines.append("=== TRANSCRIPT ===")
+    last_stamp = -timestamp_step
+    for moment, kind, content in events:
+        if kind == 0:
+            lines.append(f"\n{content}")
+            last_stamp = moment
+            continue
+        if moment - last_stamp >= timestamp_step:
+            lines.append(f"\n[{fmt_ts(moment, True)} ({round(moment)}s)] {content}")
+            last_stamp = moment
+        else:
+            lines.append(content)
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def build_sections_from_plan(
+    transcript: Transcript,
+    slides: list[Slide],
+    plan: dict,
+) -> tuple[list[Section], list[dict]]:
+    """Slice transcript segments and slides into semantic sections defined by `plan`."""
+    raw_entries = plan.get("sections") if isinstance(plan, dict) else None
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise ValueError("plan JSON must contain a non-empty `sections` list")
+
+    active_entries: list[dict] = []
+    for raw in raw_entries:
+        if not isinstance(raw, dict) or raw.get("skip"):
+            continue
+        start = _parse_timestamp_seconds(raw["start"])
+        end = _parse_timestamp_seconds(raw["end"])
+        if end < start:
+            start, end = end, start
+        active_entries.append(
+            {
+                "start": start,
+                "end": end,
+                "title": str(raw.get("title") or "").strip(),
+                "summary": str(raw.get("summary") or "").strip(),
+                "kind": str(raw.get("kind") or "content").strip().lower(),
+                "slide_indices": [
+                    int(idx) for idx in (raw.get("slide_indices") or []) if isinstance(idx, int)
+                ],
+            }
+        )
+
+    if not active_entries:
+        raise ValueError("plan JSON has no non-skipped sections")
+
+    active_entries.sort(key=lambda entry: entry["start"])
+    valid_slide_ids = {slide.index for slide in slides}
+    assigned_slides: set[int] = set()
+    for entry in active_entries:
+        unique_ids: list[int] = []
+        for idx in entry["slide_indices"]:
+            if idx in valid_slide_ids and idx not in assigned_slides:
+                assigned_slides.add(idx)
+                unique_ids.append(idx)
+        entry["slide_indices"] = unique_ids
+
+    buckets: list[list[str]] = [[] for _ in active_entries]
+    for segment in transcript.segments:
+        text = segment.text.strip()
+        if not text:
+            continue
+        midpoint = (segment.start + segment.end) / 2.0
+        for i, entry in enumerate(active_entries):
+            is_last = i == len(active_entries) - 1
+            in_span = entry["start"] <= midpoint < entry["end"]
+            if in_span or (is_last and entry["start"] <= midpoint <= entry["end"] + 1.0):
+                buckets[i].append(text)
+                break
+
+    sections: list[Section] = []
+    metadata: list[dict] = []
+    for entry, texts in zip(active_entries, buckets):
+        body_transcript = " ".join(texts).strip()
+        if not body_transcript and not entry["slide_indices"]:
+            continue
+        new_index = len(sections) + 1
+        sections.append(
+            Section(
+                index=new_index,
+                start=entry["start"],
+                end=entry["end"],
+                slide_indices=entry["slide_indices"],
+                transcript_text=body_transcript,
+            )
+        )
+        metadata.append(
+            {
+                "index": new_index,
+                "planned_title": entry["title"],
+                "summary": entry["summary"],
+                "kind": entry["kind"],
+            }
+        )
+
+    if not sections:
+        raise RuntimeError("Plan intervals matched zero transcript segments and zero slides")
+    return sections, metadata
+
+
+# --------------------------------------------------------------------------- #
+# Mechanical fallback section splitting
 # --------------------------------------------------------------------------- #
 def build_sections(transcript: Transcript, slides: list[Slide], cfg: Settings) -> list[Section]:
-    """Разделы = слайды, вокруг которых собрана относящаяся к ним речь.
-
-    Если слайдов нет вовсе (аудио-лекция, запись без демонстрации экрана),
-    падаем на честную нарезку по времени.
-    """
+    """Split a lecture mechanically by slide timeline and target character length."""
     if not slides:
         return _sections_from_time(transcript, cfg)
 
-    # хронологическая шкала показов; повторный показ слайда даёт ещё одну запись
     timeline = sorted(
         (start, end, slide.index)
         for slide in slides
         for start, end in slide.occurrences
     )
-    starts = [t[0] for t in timeline]
+    starts = [item[0] for item in timeline]
     buckets: list[list[str]] = [[] for _ in timeline]
 
     for seg in transcript.segments:
@@ -50,7 +192,6 @@ def build_sections(transcript: Transcript, slides: list[Slide], cfg: Settings) -
         buckets[max(0, i)].append(seg.text.strip())
 
     sections: list[Section] = []
-
     cur_slides: list[int] = []
     cur_text: list[str] = []
     cur_start = timeline[0][0] if timeline else 0.0
@@ -58,7 +199,7 @@ def build_sections(transcript: Transcript, slides: list[Slide], cfg: Settings) -
 
     def flush(end: float) -> None:
         nonlocal cur_slides, cur_text, cur_start
-        text = " ".join(t for t in cur_text if t).strip()
+        text = " ".join(part for part in cur_text if part).strip()
         if not text and not cur_slides:
             return
         ordered = list(dict.fromkeys(cur_slides))
@@ -75,11 +216,11 @@ def build_sections(transcript: Transcript, slides: list[Slide], cfg: Settings) -
         cur_slides, cur_text = [], []
         cur_start = end
 
-    for (start, end, slide_index), texts in zip(timeline, buckets):
+    for (_start, end, slide_index), texts in zip(timeline, buckets):
         cur_slides.append(slide_index)
         cur_text.extend(texts)
         cur_end = max(cur_end, end)
-        long_enough = sum(len(t) for t in cur_text) >= cfg.target_section_chars
+        long_enough = sum(len(part) for part in cur_text) >= cfg.target_section_chars
         too_many_slides = len(dict.fromkeys(cur_slides)) >= cfg.max_slides_per_section
         if long_enough or too_many_slides:
             flush(cur_end)
@@ -100,7 +241,7 @@ def _sections_from_time(transcript: Transcript, cfg: Settings) -> list[Section]:
     for seg in transcript.segments:
         buf.append(seg.text.strip())
         end = seg.end
-        if sum(len(t) for t in buf) >= cfg.target_section_chars:
+        if sum(len(part) for part in buf) >= cfg.target_section_chars:
             sections.append(
                 Section(
                     index=len(sections) + 1,
@@ -125,18 +266,17 @@ def _sections_from_time(transcript: Transcript, cfg: Settings) -> list[Section]:
 
 
 def _split_long(text: str, limit: int) -> list[str]:
-    """Слишком длинный кусок режем по границам предложений."""
     if len(text) <= limit * 1.4:
         return [text]
     sentences = re.split(r"(?<=[.!?…])\s+", text)
     parts, buf = [], []
     for sentence in sentences:
         buf.append(sentence)
-        if sum(len(s) + 1 for s in buf) >= limit:
+        if sum(len(item) + 1 for item in buf) >= limit:
             parts.append(" ".join(buf))
             buf = []
     if buf:
-        if parts and sum(len(s) for s in buf) < limit * 0.3:
+        if parts and sum(len(item) for item in buf) < limit * 0.3:
             parts[-1] += " " + " ".join(buf)
         else:
             parts.append(" ".join(buf))
@@ -144,120 +284,28 @@ def _split_long(text: str, limit: int) -> list[str]:
 
 
 def _merge_tiny(sections: list[Section], cfg: Settings) -> list[Section]:
-    """Склеиваем огрызки: слайд, на котором лектор молчал две минуты."""
-    out: list[Section] = []
+    merged: list[Section] = []
     for sec in sections:
         if (
-            out
+            merged
             and len(sec.transcript_text) < cfg.min_section_chars
-            and len(out[-1].slide_indices) + len(sec.slide_indices) <= cfg.max_slides_per_section + 1
+            and len(merged[-1].slide_indices) + len(sec.slide_indices)
+            <= cfg.max_slides_per_section + 1
         ):
-            prev = out[-1]
+            prev = merged[-1]
             prev.end = sec.end
             prev.transcript_text = (prev.transcript_text + " " + sec.transcript_text).strip()
             prev.slide_indices = list(dict.fromkeys(prev.slide_indices + sec.slide_indices))
             continue
-        out.append(sec)
-    for i, sec in enumerate(out, 1):
+        merged.append(sec)
+    for i, sec in enumerate(merged, 1):
         sec.index = i
-    return out
+    return merged
 
 
 # --------------------------------------------------------------------------- #
-# Проход по разделам
+# Parsing & Document Assembly
 # --------------------------------------------------------------------------- #
-def summarize_sections(
-    sections: list[Section],
-    slides: list[Slide],
-    client: LLMClient,
-    cfg: Settings,
-    cache_dir: Path,
-    progress: Progress | None = None,
-    on_section: Callable[[Section], None] | None = None,
-    on_token: Callable[[str], None] | None = None,
-) -> list[Section]:
-    ensure_dir(cache_dir)
-    by_index = {s.index: s for s in slides}
-    vision = supports_vision(cfg)
-    prompts = Prompts(cfg.doc_language)
-    system = prompts.render("section.system", detail=cfg.detail)
-    total = len(sections)
-
-    def summarize_one(sec: Section) -> Section:
-        key = text_key(
-            prompt_version(),
-            cfg.llm_key(),
-            sec.transcript_text,
-            [by_index[j].phash for j in sec.slide_indices if j in by_index],
-        )
-        cache_path = cache_dir / f"section_{sec.index:03d}_{key}.json"
-        cached = read_json(cache_path)
-        if cached:
-            sec.title = cached.get("title", "")
-            sec.body_md = cached.get("body_md", "")
-        else:
-            images = (
-                [Path(by_index[j].image) for j in sec.slide_indices if j in by_index]
-                if vision
-                else []
-            )
-            user = prompts.render(
-                "section.user",
-                index=sec.index,
-                total=total,
-                start=fmt_ts(sec.start, True),
-                end=fmt_ts(sec.end, True),
-                slide_kind="vision" if images else "none",
-                slide_refs=[
-                    {
-                        "index": slide.index,
-                        "image_number": number,
-                    }
-                    for number, slide in enumerate(
-                        (by_index[j] for j in sec.slide_indices if j in by_index), 1
-                    )
-                ],
-                transcript=sec.transcript_text,
-            )
-            raw = client.chat(
-                [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                images=images or None,
-                # Потоки нескольких разделов нельзя смешивать в одном UI-буфере.
-                on_token=on_token if cfg.llm_concurrency <= 1 else None,
-            )
-            sec.title, sec.body_md = parse_section_answer(raw, sec)
-
-        section_slides = [by_index[j] for j in sec.slide_indices if j in by_index]
-        sec.body_md = normalize_slide_markers(sec.body_md, section_slides, sec.title)
-        if not cached:
-            write_json(cache_path, {"title": sec.title, "body_md": sec.body_md})
-
-        return sec
-
-    workers = max(1, min(int(cfg.llm_concurrency), total))
-    if workers > 1:
-        from concurrent.futures import ThreadPoolExecutor
-
-        log.info("суммаризация %d разделов в %d параллельных запросах", total, workers)
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="llm-section") as pool:
-            completed = pool.map(summarize_one, sections)
-            for i, sec in enumerate(completed):
-                if on_section:
-                    on_section(sec)
-                if progress:
-                    progress((i + 1) / total, f"раздел {i + 1}/{total}: {sec.title or '…'}")
-    else:
-        for i, sec in enumerate(sections):
-            summarize_one(sec)
-
-            if on_section:
-                on_section(sec)
-            if progress:
-                progress((i + 1) / total, f"раздел {i + 1}/{total}: {sec.title or '…'}")
-
-    return sections
-
-
 def parse_section_answer(raw: str, sec: Section) -> tuple[str, str]:
     raw = (raw or "").strip()
     match = TITLE_RE.search(raw)
@@ -268,24 +316,20 @@ def parse_section_answer(raw: str, sec: Section) -> tuple[str, str]:
         title, body = "", raw
     body = body.strip()
     if not title:
-        first = next((l.strip(" #*") for l in body.splitlines() if l.strip()), "")
+        first = next((line.strip(" #*") for line in body.splitlines() if line.strip()), "")
         title = (first[:70] + "…") if len(first) > 70 else first
     if not title:
-        # без языковой привязки: заголовок из таймкода читается в любом языке
         title = f"{fmt_ts(sec.start, True)} – {fmt_ts(sec.end, True)}"
-    # модель иногда всё-таки ставит H1/H2 — понижаем, чтобы не ломать структуру
     body = re.sub(r"^(#{1,3})\s+", "#### ", body, flags=re.MULTILINE)
     return title.rstrip(".").strip(), body
 
 
-# --------------------------------------------------------------------------- #
-# Шапка документа
-# --------------------------------------------------------------------------- #
 def build_digest(sections: list[Section], limit_per_section: int = 700) -> str:
+    """Build a compact truncated excerpt of all sections."""
     parts = []
     for sec in sections:
         body = re.sub(r"\n{2,}", "\n", remove_slide_markers(sec.body_md)).strip()
-        if len(body) > limit_per_section:
+        if limit_per_section > 0 and len(body) > limit_per_section:
             body = body[:limit_per_section].rsplit(" ", 1)[0] + "…"
         parts.append(
             f"[{sec.index}] {fmt_ts(sec.start, True)}–{fmt_ts(sec.end, True)} "
@@ -294,93 +338,23 @@ def build_digest(sections: list[Section], limit_per_section: int = 700) -> str:
     return "\n\n".join(parts)
 
 
-def reduce_document(
+def build_full_digest(
     sections: list[Section],
-    client: LLMClient,
-    cfg: Settings,
-    source_name: str,
-    duration: float,
-    cache_dir: Path,
-    progress: Progress | None = None,
-    on_token: Callable[[str], None] | None = None,
-) -> dict:
-    prompts = Prompts(cfg.doc_language)
-    system = prompts.render("reduce.system")
-    digest = build_digest(sections)
-
-    key = text_key(prompt_version(), cfg.llm_key(), digest[:4000], len(digest))
-    cache_path = cache_dir / f"digest_{key}.json"
-    cached = read_json(cache_path)
-    if cached:
-        return cached
-
-    if len(digest) <= MAX_DIGEST_CHARS:
-        raw = client.chat(
-            [
-                {"role": "system", "content": system},
-                {
-                    "role": "user",
-                    "content": prompts.render(
-                        "reduce.user",
-                        source=source_name,
-                        duration=fmt_duration(duration),
-                        digest=digest,
-                    ),
-                },
-            ],
-            max_tokens=1800,
-            on_token=on_token,
-        )
-    else:
-        # длинная лекция: сначала сводим группами, потом сводим сводки
-        groups = _chunk_sections(sections, MAX_DIGEST_CHARS)
-        partials = []
-        for i, group in enumerate(groups):
-            if progress:
-                progress(i / (len(groups) + 1), f"сводка части {i + 1}/{len(groups)}")
-            partials.append(
-                client.chat(
-                    [
-                        {"role": "system", "content": system},
-                        {
-                            "role": "user",
-                            "content": prompts.render(
-                                "reduce.user",
-                                source=source_name,
-                                duration=fmt_duration(duration),
-                                digest=build_digest(group, 450),
-                            ),
-                        },
-                    ],
-                    max_tokens=1400,
-                )
-            )
-        raw = client.chat(
-            [
-                {"role": "system", "content": prompts.render("merge.system")},
-                {"role": "user", "content": "\n\n---\n\n".join(partials)},
-            ],
-            max_tokens=1800,
-            on_token=on_token,
-        )
-
-    parsed = parse_digest(raw)
-    write_json(cache_path, parsed)
-    return parsed
-
-
-def _chunk_sections(sections: list[Section], limit: int) -> list[list[Section]]:
-    groups, buf, size = [], [], 0
+    max_chars: int = DEFAULT_FULL_DIGEST_MAX_CHARS,
+) -> str:
+    """Build a full-text compilation of all sections for consistency review and digest writing."""
+    parts = []
     for sec in sections:
-        piece = min(len(sec.body_md), 700) + 80
-        if buf and size + piece > limit:
-            groups.append(buf)
-            buf, size = [], 0
-        buf.append(sec)
-        size += piece
-    if buf:
-        groups.append(buf)
-    return groups
+        body = remove_slide_markers(sec.body_md).strip()
+        parts.append(
+            f"=== SECTION {sec.index} ({fmt_ts(sec.start, True)}–{fmt_ts(sec.end, True)}): "
+            f"{sec.title} ===\n{body}"
+        )
+    full = "\n\n".join(parts)
+    if max_chars <= 0 or len(full) <= max_chars:
+        return full
+    per_section = max(1200, max_chars // max(1, len(sections)))
+    return build_digest(sections, limit_per_section=per_section)
 
 
 MARKERS = {
@@ -390,13 +364,11 @@ MARKERS = {
     "GLOSSARY": ("GLOSSARY", "СЛОВАРЬ", "ТЕРМИНЫ", "СЛОВАРЬ ТЕРМИНОВ"),
 }
 _MARKER_LOOKUP = {alias: key for key, aliases in MARKERS.items() for alias in aliases}
-# маркер пишется капсом, поэтому строку с настоящим названием мы за него не примем
 _MARKER_RE = re.compile(r"^\s*(?:#{1,4}\s*)?\**\s*([A-ZА-ЯЁ][A-ZА-ЯЁ \-]{1,30})\**\s*:?\s*(.*)$")
 _HEADING_RE = re.compile(r"^\s*#{1,4}\s+(.+?)\s*$")
 
 
 def _marker(line: str) -> tuple[str | None, str]:
-    """(имя блока, остаток строки) — понимает «### TITLE», «**ПЛАН**», «TITLE: ...»."""
     match = _MARKER_RE.match(line)
     if not match:
         return None, ""
@@ -405,7 +377,6 @@ def _marker(line: str) -> tuple[str | None, str]:
     if not name:
         return None, ""
     stripped = line.strip()
-    # иначе абзац, начинающийся со слова «ПЛАН», станет заголовком блока
     header_like = (
         stripped.startswith(("#", "*"))
         or not rest.strip()
@@ -417,8 +388,6 @@ def _marker(line: str) -> tuple[str | None, str]:
 def parse_digest(raw: str) -> dict:
     blocks: dict[str, list[str]] = {}
     current: str | None = None
-    # модель часто подставляет само название вместо строки «### TITLE» —
-    # тогда заголовком считаем то, что стоит до первого маркера
     stray_title = ""
 
     for line in (raw or "").splitlines():
@@ -441,21 +410,17 @@ def parse_digest(raw: str) -> dict:
 
     title = joined("TITLE").splitlines() or ([stray_title] if stray_title else [])
     outline = [
-        re.sub(r"^\s*[-*•]\s*", "", l).strip()
-        for l in blocks.get("OUTLINE", [])
-        if l.strip().startswith(("-", "*", "•"))
+        re.sub(r"^\s*[-*•]\s*", "", line).strip()
+        for line in blocks.get("OUTLINE", [])
+        if line.strip().startswith(("-", "*", "•"))
     ]
     glossary: list[tuple[str, str]] = []
     for line in blocks.get("GLOSSARY", []):
         line = re.sub(r"^\s*[-*•]\s*", "", line).strip()
         if not line:
             continue
-        # дефис — только отбитый пробелами: иначе «$\\epsilon$-жадный подход»
-        # разрезается пополам по дефису внутри самого термина
         match = re.match(r"^\**(.+?)\**\s+[—–−-]\s+(.+)$", line)
         if match:
-            # «**Термин** $формула$» оставляет звёздочки внутри — убираем их
-            # отовсюду, а формулу разберёт рендер
             term = match.group(1).replace("**", "").replace("__", "").strip(" *_")
             glossary.append((term, match.group(2).strip()))
 
@@ -481,7 +446,7 @@ def assemble_document(
         duration=duration,
         abstract=digest.get("abstract", ""),
         outline=digest.get("outline", []),
-        glossary=[tuple(g) for g in digest.get("glossary", [])],
+        glossary=[tuple(item) for item in digest.get("glossary", [])],
         sections=sections,
         slides=slides,
     )

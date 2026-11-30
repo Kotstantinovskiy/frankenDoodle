@@ -6,7 +6,6 @@ from frankendoodle.ai.summarize import (
     build_sections,
     parse_digest,
     parse_section_answer,
-    summarize_sections,
 )
 
 
@@ -107,40 +106,6 @@ def test_parse_section_answer_without_title_line():
     title, body = parse_section_answer(raw, section)
     assert title
     assert body == raw
-
-
-def test_vllm_sections_can_run_concurrently(tmp_path):
-    import threading
-    import time
-
-    class ConcurrentClient:
-        def __init__(self):
-            self.active = 0
-            self.peak = 0
-            self.lock = threading.Lock()
-
-        def chat(self, messages, images=None, max_tokens=None, on_token=None):
-            with self.lock:
-                self.active += 1
-                self.peak = max(self.peak, self.active)
-            time.sleep(0.03)
-            with self.lock:
-                self.active -= 1
-            return "TITLE: Раздел\n\nТекст раздела."
-
-    sections = [
-        Section(index=i, start=i, end=i + 1, slide_indices=[], transcript_text=f"текст {i}")
-        for i in range(1, 5)
-    ]
-    client = ConcurrentClient()
-    cfg = Settings(
-        llm_backend="vllm",
-        hf_model="google/gemma-4-31B-it",
-        llm_concurrency=4,
-    )
-    result = summarize_sections(sections, [], client, cfg, tmp_path)
-    assert client.peak == 4
-    assert [section.index for section in result] == [1, 2, 3, 4]
 
 
 def test_parse_digest():

@@ -201,19 +201,6 @@ def test_patch_leaves_the_rest_of_the_board_alone(tmp_path: Path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # Слайд целиком
 # --------------------------------------------------------------------------- #
-class FakeClient:
-    def __init__(self, answer: str):
-        self.answer = answer
-        self.calls = 0
-
-    def chat(self, messages, images=None, max_tokens=None, on_token=None) -> str:
-        self.calls += 1
-        return self.answer
-
-    def check(self) -> str:
-        return "OK"
-
-
 def test_clean_slide_crops_and_removes(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 90, 160, 230, 300]))
     monkeypatch.setattr(cleanup.sam2_mask, "lecturer_masks", fixed_person_masks)
@@ -221,9 +208,9 @@ def test_clean_slide_crops_and_removes(tmp_path: Path, monkeypatch):
     image = board_image(tmp_path / "slide.png", person_x=160)
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
     cfg = Settings(clean_slides=True)
-    client = FakeClient('{"board": [0, 0, 1000, 850], "person": [375, 250, 550, 830]}')
+    regions = cleanup.parse_regions('{"board": [0, 0, 1000, 850], "person": [375, 250, 550, 830]}')
 
-    report = cleanup.clean_slide(slide, Path("v.mp4"), client, cfg, tmp_path / "cache")
+    report = cleanup.clean_slide(slide, Path("v.mp4"), regions, cfg, tmp_path / "cache")
     assert report["cropped"]
     assert report["person"] == "медиана"
     with Image.open(image) as img:
@@ -234,7 +221,7 @@ def test_clean_slide_removes_lecturer_before_sam_crop(tmp_path: Path, monkeypatc
     image = board_image(tmp_path / "slide.png", person_x=160)
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
     cfg = Settings(clean_slides=True)
-    client = FakeClient(
+    regions = cleanup.parse_regions(
         '{"board": [20, 20, 980, 900], "person": [375, 250, 550, 830]}'
     )
     events: list[str] = []
@@ -251,23 +238,30 @@ def test_clean_slide_removes_lecturer_before_sam_crop(tmp_path: Path, monkeypatc
     monkeypatch.setattr(cleanup, "crop_to_sam_box", crop)
 
     report = cleanup.clean_slide(
-        slide, Path("v.mp4"), client, cfg, tmp_path / "cache"
+        slide, Path("v.mp4"), regions, cfg, tmp_path / "cache"
     )
 
     assert events == ["remove", "crop"]
     assert report == {"cropped": True, "person": "медиана", "moved": 0.5}
 
 
-def test_regions_are_asked_once_per_image(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(cleanup, "grab_frame", fake_grabber([20, 300]))
-    image = board_image(tmp_path / "slide.png")
-    slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
-    cfg = Settings(clean_slides=True, clean_crop=False, clean_person=False)
-    client = FakeClient('{"board": [0, 0, 1000, 1000], "person": null}')
-
-    cleanup.clean_slide(slide, Path("v.mp4"), client, cfg, tmp_path / "cache")
-    cleanup.clean_slide(slide, Path("v.mp4"), client, cfg, tmp_path / "cache")
-    assert client.calls == 1
+def test_load_regions_map_merges_default_and_per_slide_overrides():
+    resolved = cleanup.load_regions_map(
+        {
+            "default": {"board": [40, 50, 960, 900], "person": None},
+            "slides": {
+                "1": {"person": [300, 200, 500, 900]},
+                "2": {"board": [0, 0, 1000, 1000], "person": None},
+            },
+        },
+        [1, 2, 3],
+    )
+    assert resolved[1].board == pytest.approx((0.04, 0.05, 0.96, 0.9))
+    assert resolved[1].person == pytest.approx((0.3, 0.2, 0.5, 0.9))
+    assert resolved[2].board == pytest.approx((0.0, 0.0, 1.0, 1.0))
+    assert resolved[2].person is None
+    assert resolved[3].board == pytest.approx((0.04, 0.05, 0.96, 0.9))
+    assert resolved[3].person is None
 
 
 def test_no_person_means_no_frame_reading(tmp_path: Path, monkeypatch):
@@ -279,9 +273,9 @@ def test_no_person_means_no_frame_reading(tmp_path: Path, monkeypatch):
     image = board_image(tmp_path / "slide.png")
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
     cfg = Settings(clean_slides=True)
-    client = FakeClient('{"board": [0, 0, 1000, 1000], "person": null}')
+    regions = cleanup.parse_regions('{"board": [0, 0, 1000, 1000], "person": null}')
 
-    report = cleanup.clean_slide(slide, Path("v.mp4"), client, cfg, tmp_path / "cache")
+    report = cleanup.clean_slide(slide, Path("v.mp4"), regions, cfg, tmp_path / "cache")
     assert report["person"] == ""
 
 
@@ -292,7 +286,7 @@ def test_broken_answer_leaves_the_image_untouched(tmp_path: Path):
     cfg = Settings(clean_slides=True)
 
     report = cleanup.clean_slide(
-        slide, Path("v.mp4"), FakeClient("не знаю"), cfg, tmp_path / "cache"
+        slide, Path("v.mp4"), cleanup.parse_regions("не знаю"), cfg, tmp_path / "cache"
     )
     assert report == {"cropped": False, "person": "", "moved": 0.0}
     assert image.read_bytes() == before
@@ -323,9 +317,8 @@ def test_grab_frame_signature_matches_the_fake():
 def test_cleaning_settings_have_their_own_cache_key():
     plain = Settings()
     assert plain.clean_key() != Settings(clean_slides=True).clean_key()
-    # чистка не должна сбрасывать расшифровку и конспекты
+    # чистка не должна сбрасывать расшифровку
     assert plain.asr_key() == Settings(clean_slides=True).asr_key()
-    assert plain.llm_key() == Settings(clean_slides=True).llm_key()
     assert plain.clean_key() != Settings(sam_mask_dilation=15).clean_key()
     # SAM и окно медианы работают только в чистке — съёмку слайдов не сбрасывают
     assert plain.slides_key() == Settings(sam_model="other/sam").slides_key()
@@ -346,9 +339,9 @@ def test_occluded_frames_are_reported_for_dedup(tmp_path: Path, monkeypatch):
     image = board_image(tmp_path / "slide.png", person_x=160)
     slide = Slide(index=7, image=str(image), occurrences=[(0.0, 60.0)])
     cfg = Settings(clean_slides=True)
-    client = FakeClient('{"board": [0, 0, 1000, 1000], "person": [350, 200, 570, 850]}')
+    regions = {7: cleanup.parse_regions('{"board": [0, 0, 1000, 1000], "person": [350, 200, 570, 850]}')}
 
-    warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), client, cfg, tmp_path / "c")
+    warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), regions, cfg, tmp_path / "c")
     assert occluded == {7}
     assert warnings and "лектор закрывает доску" in warnings[0]
 
@@ -398,9 +391,9 @@ def test_missing_sam_is_reported_honestly(tmp_path: Path, monkeypatch):
     image = board_image(tmp_path / "slide.png", person_x=160)
     slide = Slide(index=1, image=str(image), occurrences=[(0.0, 60.0)])
     cfg = Settings(clean_slides=True, clean_crop=False)
-    client = FakeClient('{"board": null, "person": [375, 250, 550, 830]}')
+    regions = {1: cleanup.parse_regions('{"board": null, "person": [375, 250, 550, 830]}')}
 
-    warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), client, cfg, tmp_path / "c")
+    warnings, occluded = cleanup.clean_slides([slide], Path("v.mp4"), regions, cfg, tmp_path / "c")
     assert occluded == {1}
     assert len(warnings) == 1 and "SAM 2" in warnings[0] and "--extra sam" in warnings[0]
 
