@@ -10,7 +10,6 @@ from pathlib import Path
 
 DEFAULT_PARAKEET = "mlx-community/parakeet-tdt-0.6b-v3"
 DEFAULT_PARAKEET_HF = "nvidia/parakeet-tdt-0.6b-v3"
-DEFAULT_SAM2 = "facebook/sam2.1-hiera-tiny"
 DEFAULT_LLM_LABEL = "agent-skill"
 
 
@@ -46,17 +45,6 @@ class Settings:
     slide_max_width: int = 1600
     vision_max_width: int = 1100
     crop_borders: bool = True
-
-    # ---------- Board / Frame Cleanup (SAM 2) ----------
-    clean_slides: bool = False
-    clean_crop: bool = True
-    clean_person: bool = True
-    clean_min_area: float = 0.25
-    clean_window: float = 150.0
-    clean_samples: int = 15
-    sam_model: str = DEFAULT_SAM2
-    sam_device: str = "auto"  # auto | cpu | cuda:0 | cuda:1
-    sam_mask_dilation: int = 9
 
     # ---------- Sections ----------
     target_section_chars: int = 12000
@@ -128,23 +116,6 @@ class Settings:
                 self.max_slides,
                 self.slide_max_width,
                 self.crop_borders,
-            ]
-        )
-
-    def clean_key(self) -> str:
-        """Cache key for SAM 2 board cropping and lecturer removal."""
-        return _key(
-            [
-                "person-mask-patch-v2",
-                self.clean_slides,
-                self.clean_crop,
-                self.clean_person,
-                self.clean_min_area,
-                self.clean_window,
-                self.clean_samples,
-                self.sam_model,
-                self.sam_device,
-                self.sam_mask_dilation,
             ]
         )
 

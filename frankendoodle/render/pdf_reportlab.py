@@ -38,14 +38,17 @@ from ..core.config import Settings
 from ..core.models import LectureDoc
 from ..core.utils import fmt_ts
 from . import mathimg
+from .figures import load_figure
 from .fonts import BODY, HEAD, MONO, register_fonts
 from .markdown_ast import (
     Block,
     CodeBlock,
+    FigureBlock,
     Heading,
     ListBlock,
     MathBlock,
     Paragraph as MdParagraph,
+    QuoteBlock,
     Rule,
     Run,
     SlideBlock,
@@ -55,6 +58,11 @@ from .markdown_ast import (
 from .slide_placement import normalize_slide_markers
 
 log = logging.getLogger("frankenDoodle.pdf")
+
+# slides and figures share one box: at most this share of the text width and page height
+IMAGE_MAX_WIDTH_SHARE = 0.78
+IMAGE_MAX_HEIGHT_SHARE = 0.30
+ASIDE_INDENT = 10  # points between the aside's bar and its text
 
 PAGE_W, PAGE_H = A4
 MARGIN = 20 * mm
@@ -69,12 +77,7 @@ _NUMERIC_VALIGN: bool | None = None
 # Инлайн -> разметка ReportLab
 # --------------------------------------------------------------------------- #
 def _escape(text: str) -> str:
-    return (
-        text.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\x00", "")
-    )
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\x00", "")
 
 
 def _numeric_valign_supported() -> bool:
@@ -99,9 +102,7 @@ def runs_to_markup(
         if run.math:
             out.append(_inline_math(run.text, math_dir, size, mono))
         elif run.code:
-            out.append(
-                f'<font face="{mono}" size="{size - 1:.1f}">{_escape(run.text)}</font>'
-            )
+            out.append(f'<font face="{mono}" size="{size - 1:.1f}">{_escape(run.text)}</font>')
         else:
             text = _escape(run.text)
             if run.bold:
@@ -118,8 +119,7 @@ def _inline_math(latex: str, math_dir: Path, size: float, mono: str = MONO) -> s
         return f'<font face="{mono}" size="{size - 1:.1f}">{_escape(latex)}</font>'
     valign = f'valign="{-image.depth:.2f}"' if _numeric_valign_supported() else 'valign="middle"'
     return (
-        f'<img src="{image.path}" width="{image.width:.2f}" '
-        f'height="{image.height:.2f}" {valign}/>'
+        f'<img src="{image.path}" width="{image.width:.2f}" height="{image.height:.2f}" {valign}/>'
     )
 
 
@@ -361,12 +361,11 @@ class ReportLabRenderer:
             Paragraph(_escape(self.doc.title), s["title"]),
             HRule(self.frame_width * 0.4),
             Spacer(1, 6 * mm),
-            Paragraph(
-                self.t("notes"), s["subtitle"]
-            ),
+            Paragraph(self.t("notes"), s["subtitle"]),
             Paragraph(_escape(self.doc.source_name), s["subtitle"]),
             Paragraph(
-                self.t("duration") + ": "
+                self.t("duration")
+                + ": "
                 + languages.format_duration(self.doc.duration, self.cfg.doc_language),
                 s["subtitle"],
             ),
@@ -377,8 +376,7 @@ class ReportLabRenderer:
         story: list = []
         if self.doc.abstract:
             story.append(Paragraph(self.t("abstract"), s["h1"]))
-            for block in parse_markdown(self.doc.abstract):
-                story += self._render_block(block)
+            story += self._render_blocks(parse_markdown(self.doc.abstract))
 
         toc = TableOfContents()
         toc.levelStyles = [s["toc1"], s["toc2"]]
@@ -405,7 +403,9 @@ class ReportLabRenderer:
         used_slides: set[int] = set()
         for section in self.doc.sections:
             opening: list = [
-                Paragraph(runs_to_markup(_inline(section.title), self.math_dir, mono=self.mono), s["h1"])
+                Paragraph(
+                    runs_to_markup(_inline(section.title), self.math_dir, mono=self.mono), s["h1"]
+                )
             ]
             if self.cfg.include_timecodes:
                 opening.append(
@@ -424,9 +424,7 @@ class ReportLabRenderer:
             body = normalize_slide_markers(section.body_md, section_slides, section.title)
             if not self.cfg.include_slides_in_pdf:
                 body = normalize_slide_markers(body, [], section.title)
-            blocks: list = []
-            for block in parse_markdown(body):
-                blocks += self._render_block(block)
+            blocks = self._render_blocks(parse_markdown(body))
 
             # Заголовок и начало текста уезжают на новую страницу вместе —
             # иначе раздел открывается одним заголовком в подвале.
@@ -449,15 +447,58 @@ class ReportLabRenderer:
                 width, height = img.size
         except Exception:  # noqa: BLE001
             return []
-        page_h = PAGE_H - 2 * MARGIN
-        scale = min((self.frame_width * 0.78) / width, (page_h * 0.30) / height)
-        content = [
-            Image(str(path), width=width * scale, height=height * scale),
-            Paragraph(_escape(caption), self.styles["caption"]),
-        ]
-        return [KeepTogether(content)]
+        scale = self._fit_scale(width, height)
+        picture = Image(str(path), width=width * scale, height=height * scale)
+        return self._captioned(picture, caption)
+
+    def _fit_scale(self, width: float, height: float) -> float:
+        """Scale that fits a picture into the box slides and figures share."""
+        page_height = PAGE_H - 2 * MARGIN
+        return min(
+            (self.frame_width * IMAGE_MAX_WIDTH_SHARE) / width,
+            (page_height * IMAGE_MAX_HEIGHT_SHARE) / height,
+        )
+
+    def _captioned(self, picture: Flowable, caption: str) -> list:
+        return [KeepTogether([picture, Paragraph(_escape(caption), self.styles["caption"])])]
+
+    def _aside(self, block: QuoteBlock) -> list:
+        """An on-topic digression: the inner blocks behind a vertical bar on the left."""
+        inner = self._render_blocks(block.blocks)
+        if not inner:
+            return []
+        table = Table([[inner]], colWidths=[self.frame_width])
+        table.setStyle(
+            TableStyle(
+                [
+                    ("LINEBEFORE", (0, 0), (0, 0), 1.2, ACCENT),
+                    ("LEFTPADDING", (0, 0), (0, 0), ASIDE_INDENT),
+                    ("TOPPADDING", (0, 0), (0, 0), 2),
+                    ("BOTTOMPADDING", (0, 0), (0, 0), 2),
+                ]
+            )
+        )
+        return [Spacer(1, 4), table, Spacer(1, 4)]
+
+    def _drawing(self, name: str, caption: str) -> list:
+        svg_path = self.doc.figure_path(name)
+        drawing = load_figure(svg_path) if svg_path else None
+        if drawing is None:
+            return []
+        scale = self._fit_scale(drawing.width, drawing.height)
+        drawing.scale(scale, scale)
+        drawing.width *= scale
+        drawing.height *= scale
+        drawing.hAlign = "CENTER"
+        return self._captioned(drawing, caption)
 
     # ---- блоки markdown ----
+    def _render_blocks(self, blocks: list[Block]) -> list:
+        story: list = []
+        for block in blocks:
+            story += self._render_block(block)
+        return story
+
     def _render_block(self, block: Block) -> list:
         s = self.styles
         if isinstance(block, Heading):
@@ -477,7 +518,9 @@ class ReportLabRenderer:
                 bullet = f"{item.number or i}." if block.ordered else ("–" if item.level else "•")
                 out.append(
                     Paragraph(
-                        runs_to_markup(item.runs, self.math_dir, mono=self.mono), style, bulletText=bullet
+                        runs_to_markup(item.runs, self.math_dir, mono=self.mono),
+                        style,
+                        bulletText=bullet,
                     )
                 )
             return out
@@ -490,6 +533,12 @@ class ReportLabRenderer:
 
         if isinstance(block, SlideBlock):
             return self._slide(block.index, block.caption)
+
+        if isinstance(block, FigureBlock):
+            return self._drawing(block.name, block.caption)
+
+        if isinstance(block, QuoteBlock):
+            return self._aside(block)
 
         if isinstance(block, TableBlock):
             return self._table(block)
@@ -520,11 +569,19 @@ class ReportLabRenderer:
         s = self.styles
         cell = ParagraphStyle("L2PCell", parent=s["body"], alignment=0, spaceAfter=0)
         head = ParagraphStyle("L2PCellHead", parent=cell, fontName=self.head_font)
-        data = [[Paragraph(runs_to_markup(c, self.math_dir, 9.5, mono=self.mono), head) for c in block.header]]
+        data = [
+            [
+                Paragraph(runs_to_markup(c, self.math_dir, 9.5, mono=self.mono), head)
+                for c in block.header
+            ]
+        ]
         for row in block.rows:
             row = row + [[]] * (len(block.header) - len(row))
             data.append(
-                [Paragraph(runs_to_markup(c, self.math_dir, 9.5, mono=self.mono), cell) for c in row[: len(block.header)]]
+                [
+                    Paragraph(runs_to_markup(c, self.math_dir, 9.5, mono=self.mono), cell)
+                    for c in row[: len(block.header)]
+                ]
             )
         columns = max(1, len(block.header))
         table = Table(data, colWidths=[self.frame_width / columns] * columns, repeatRows=1)

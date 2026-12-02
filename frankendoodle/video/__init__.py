@@ -1,1 +1,1 @@
-"""Video decoding, content detection, slide extraction, and cleanup."""
+"""Video decoding, content detection, and slide extraction."""

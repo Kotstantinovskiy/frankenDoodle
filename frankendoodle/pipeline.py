@@ -93,11 +93,7 @@ def render_document(
         pdf_reportlab.render_pdf(doc, cfg, pdf_path, work / "math")
         result.engine = "reportlab"
         try:
-            tex_dir = ensure_dir(out_dir / "latex")
-            images = latex_out.stage_images(doc, tex_dir)
-            tex_path = tex_dir / "document.tex"
-            tex_path.write_text(latex_out.LatexRenderer(doc, cfg, images).build_tex(), "utf-8")
-            result.tex_path = tex_path
+            result.tex_path = latex_out.build_tex_file(doc, cfg, out_dir / "latex")
         except Exception:  # noqa: BLE001
             log.debug("не удалось сохранить .tex", exc_info=True)
 

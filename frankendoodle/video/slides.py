@@ -51,9 +51,7 @@ def hamming_frac(a: int, b: int, nbits: int) -> float:
 
 
 def small_map(gray: np.ndarray) -> np.ndarray:
-    return np.asarray(
-        Image.fromarray(gray).resize((SMALL, SMALL), Image.BOX), dtype=np.float32
-    )
+    return np.asarray(Image.fromarray(gray).resize((SMALL, SMALL), Image.BOX), dtype=np.float32)
 
 
 def pixel_dist(a: np.ndarray, b: np.ndarray) -> float:
@@ -232,9 +230,7 @@ def horizontal_shift(a: np.ndarray, b: np.ndarray, limit: int = 80) -> int:
     return int(np.argmax(corr[lo:hi]) + lo - center)
 
 
-def static_flags(
-    profiles: list[np.ndarray], tolerance: int = 6
-) -> list[bool]:
+def static_flags(profiles: list[np.ndarray], tolerance: int = 6) -> list[bool]:
     """Для каждого сэмпла: стоит ли камера на месте.
 
     На живой лекции оператор ведёт камеру за лектором. Во время проводки кадр
@@ -416,9 +412,7 @@ def filter_and_merge(runs: list[Run], cfg: Settings, mask: np.ndarray | None = N
     return merged
 
 
-def deduplicate(
-    runs: list[Run], cfg: Settings, mask: np.ndarray | None = None
-) -> list[Run]:
+def deduplicate(runs: list[Run], cfg: Settings, mask: np.ndarray | None = None) -> list[Run]:
     """Глобальная дедупликация: возврат к уже показанному слайду."""
     nbits = cfg.hash_size * cfg.hash_size
     unique: list[Run] = []
@@ -449,36 +443,116 @@ def deduplicate(
     return unique
 
 
-def crop_to_region(image: Path, region: Region) -> tuple[int, int, int, int] | None:
-    """Вырезает из сохранённого кадра панель с материалом.
-
-    Возвращает рамку в пикселях исходного кадра или None, если резать нечего.
-    """
+def crop_to_region(image: Path, region: Region) -> None:
+    """Вырезает из сохранённого кадра панель с материалом; если резать нечего, кадр не меняется."""
     try:
         with Image.open(image) as img:
             rgb = img.convert("RGB")
             box = region_to_box(region, rgb.width, rgb.height)
             if box[2] - box[0] < 32 or box[3] - box[1] < 32:
-                return None
+                return
             if box == (0, 0, rgb.width, rgb.height):
-                return None
+                return
             rgb.crop(box).save(image)
     except Exception:  # noqa: BLE001
+        return
+
+
+# Dark letterbox / player chrome: a dark, flat band at the edge that steps up sharply
+# into the slide. Brightness is 0..255; spread is the 90th minus the 10th percentile.
+DARK_BORDER_MIN_LINES = 10
+DARK_BORDER_WINDOW = 4  # lines checked at the edge and on each side of the step
+DARK_BORDER_MAX_LEVEL = 95.0
+# a border line has next to no bright pixels; thin light text on a dark slide has more
+DARK_BORDER_MAX_BRIGHT_SHARE = 0.002
+DARK_BORDER_PROBE_SPREAD = 30.0
+DARK_BORDER_LINE_SPREAD = 35.0
+DARK_BORDER_MIN_STEP = 35.0
+# Fallback for a non-dark solid frame shared by all four edges.
+RING_MAX_SPREAD = 40.0
+RING_MIN_CONTENT_PIXELS = 3  # fewer differing pixels in a line is noise, not a page number
+RING_PADDING = 2
+# the sampled ring is 1/20 of the shorter side deep, but at most 4 lines
+RING_DEPTH_DIVISOR = 20
+RING_MAX_DEPTH = 4
+
+
+def _spread(pixels: np.ndarray) -> float:
+    low, high = np.percentile(pixels, [10, 90])
+    return float(high - low)
+
+
+def _is_dark_and_flat(pixels: np.ndarray, *, max_spread: float) -> bool:
+    bright_share = float(np.mean(pixels > DARK_BORDER_MAX_LEVEL))
+    return bright_share <= DARK_BORDER_MAX_BRIGHT_SHARE and _spread(pixels) <= max_spread
+
+
+def _dark_border_depth(ordered: np.ndarray) -> int:
+    """Thickness of a dark letterbox band at the start of `ordered` lines, 0 if there is none.
+
+    Pass the lines in scan order: rows from the top, `gray[::-1]` from the bottom, and the
+    transposed image for columns.
+    """
+    count = len(ordered)
+    if count < DARK_BORDER_MIN_LINES:
+        return 0
+
+    # line 0 is skipped: H.264 edge noise and 1px drop shadows live there
+    probe = ordered[1:DARK_BORDER_WINDOW]
+    if not _is_dark_and_flat(probe, max_spread=DARK_BORDER_PROBE_SPREAD):
+        return 0
+
+    depth = 1
+    while depth < count and _is_dark_and_flat(ordered[depth], max_spread=DARK_BORDER_LINE_SPREAD):
+        depth += 1
+
+    if depth <= 1 or depth >= count - DARK_BORDER_WINDOW:
+        return 0
+    border_level = float(np.median(ordered[max(1, depth - DARK_BORDER_WINDOW) : depth]))
+    inside_level = float(np.percentile(ordered[depth : depth + DARK_BORDER_WINDOW], 75))
+    if inside_level - border_level < DARK_BORDER_MIN_STEP:
+        return 0
+    return depth
+
+
+def _uniform_ring_box(gray: np.ndarray, tolerance: int) -> tuple[int, int, int, int] | None:
+    """Content box inside a solid-colour frame around all four edges, or None if there is none."""
+    height, width = gray.shape
+    ring_depth = min(RING_MAX_DEPTH, max(1, min(height, width) // RING_DEPTH_DIVISOR))
+    ring = np.concatenate(
+        [
+            gray[:ring_depth, :].ravel(),
+            gray[-ring_depth:, :].ravel(),
+            gray[:, :ring_depth].ravel(),
+            gray[:, -ring_depth:].ravel(),
+        ]
+    )
+    if _spread(ring) > RING_MAX_SPREAD:
         return None
-    return box
+
+    border = float(np.median(ring))
+    content = np.abs(gray - border) > tolerance
+    rows = np.where(content.sum(axis=1) >= RING_MIN_CONTENT_PIXELS)[0]
+    cols = np.where(content.sum(axis=0) >= RING_MIN_CONTENT_PIXELS)[0]
+    if len(rows) == 0 or len(cols) == 0:
+        return None
+    return (
+        max(0, int(cols[0]) - RING_PADDING),
+        max(0, int(rows[0]) - RING_PADDING),
+        min(width, int(cols[-1]) + 1 + RING_PADDING),
+        min(height, int(rows[-1]) + 1 + RING_PADDING),
+    )
 
 
 def crop_borders(
-    image: Path, tolerance: int = 12, min_keep: float = 0.35
+    image: Path, tolerance: int = 16, min_keep: float = 0.35
 ) -> tuple[int, int, int, int] | None:
-    """Срезает однотонные поля вокруг кадра.
+    """Trim dark letterbox/player chrome or uniform outer borders around a slide frame.
 
-    Запись экрана почти всегда приезжает в чёрной рамке: демонстрируемое окно
-    не совпадает по пропорциям с кадром. Эти поля занимают до трети площади —
-    на них уходит место в PDF и лишние токены при отправке слайда модели.
-
-    Возвращает рамку обрезки в пикселях исходного кадра, если картинку
-    действительно обрезали, иначе None.
+    Checks each of the 4 sides independently for uniform dark borders with a sharp
+    transition into slide content (robust to H.264 edge noise, 1px drop-shadow lines,
+    and asymmetric top bars or 4:3 pillarboxes). Falls back to uniform-ring detection
+    for non-dark solid borders. Returns the crop box in original pixel coordinates, or None.
     """
     try:
         with Image.open(image) as img:
@@ -488,29 +562,24 @@ def crop_borders(
         return None
 
     height, width = gray.shape
-    # цвет поля берём по углам: он одинаков у всех четырёх
-    corners = [gray[0, 0], gray[0, -1], gray[-1, 0], gray[-1, -1]]
-    border = float(np.median(corners))
-    content = np.abs(gray - border) > tolerance
-    if not content.any():
+    top = _dark_border_depth(gray)
+    bottom = height - _dark_border_depth(gray[::-1])
+    left = _dark_border_depth(gray.T)
+    right = width - _dark_border_depth(gray.T[::-1])
+
+    if (left, top, right, bottom) == (0, 0, width, height):
+        ring_box = _uniform_ring_box(gray, tolerance)
+        if ring_box is None:
+            return None
+        left, top, right, bottom = ring_box
+
+    if bottom <= top or right <= left:
         return None
-
-    rows = np.where(content.any(axis=1))[0]
-    cols = np.where(content.any(axis=0))[0]
-    top, bottom = int(rows[0]), int(rows[-1]) + 1
-    left, right = int(cols[0]), int(cols[-1]) + 1
-
     kept = ((bottom - top) * (right - left)) / (height * width)
     if kept > 0.985 or kept < min_keep:
-        return None  # резать нечего или срезали бы сам слайд
+        return None
 
-    pad = 2
-    box = (
-        max(0, left - pad),
-        max(0, top - pad),
-        min(width, right + pad),
-        min(height, bottom + pad),
-    )
+    box = (left, top, right, bottom)
     try:
         with Image.open(image) as img:
             img.convert("RGB").crop(box).save(image)
@@ -563,7 +632,11 @@ def extract_slides(
         # на доске меняется односторонне и в маску не попадает.
         mask = live_video_mask(median, threshold=18.0, ratio=0.25)
         runs = periodic_runs(
-            times, smalls, cfg, interval, median,
+            times,
+            smalls,
+            cfg,
+            interval,
+            median,
             profiles if cfg.stabilise_camera else None,
         )
         runs = filter_and_merge(runs, cfg, mask)
@@ -584,28 +657,20 @@ def extract_slides(
             progress(
                 (i + 1) / max(1, len(runs)),
                 f"слайд {i + 1}/{len(runs)}: извлечение кадра",
-        )
+            )
         png = out_dir / f"slide_{len(slides) + 1:03d}.png"
         try:
-            # Всегда сохраняем именно опорный кадр. Доска очищается один раз на
-            # следующем этапе: медиана меняет только SAM-маску лектора, а весь
-            # остальной кадр остаётся привязанным к этому моменту времени.
             grab_frame(video, run.rep_time, png, cfg.slide_max_width)
         except RuntimeError as exc:
             log.warning("не удалось достать кадр на %.1fs: %s", run.rep_time, exc)
             continue
 
-        # Для доски границы определяет VLM + SAM на единственном этапе чистки.
-        # Старый поиск однотонного поля может принять чистые поля доски за рамку
-        # и срезать их до написанного. Для скринкаста/слайдов он всё ещё полезен.
-        crop = crop_to_region(png, region) if region else None
+        if region:
+            crop_to_region(png, region)
+        # Поиск однотонного поля принял бы чистые края доски за рамку и срезал
+        # бы их до написанного, поэтому доску не трогаем.
         if cfg.crop_borders and mode != "board":
-            borders = crop_borders(png)
-            if borders:
-                # рамка полей считалась уже на вырезанной панели — переводим
-                # в координаты полного кадра, чтобы чистка резала так же
-                dx, dy = (crop[0], crop[1]) if crop else (0, 0)
-                crop = (dx + borders[0], dy + borders[1], dx + borders[2], dy + borders[3])
+            crop_borders(png)
 
         slides.append(
             Slide(
@@ -614,7 +679,6 @@ def extract_slides(
                 occurrences=sorted(run.occurrences),
                 captured_at=run.rep_time,
                 phash=f"{run.rep_hash:x}",
-                crop=crop,
             )
         )
 

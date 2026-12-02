@@ -10,7 +10,7 @@ from pathlib import Path
 from ..core.config import Settings
 from ..core.models import LectureDoc, Section, Slide, Transcript
 from ..core.utils import fmt_ts
-from ..render.slide_placement import remove_slide_markers
+from ..render.slide_placement import remove_markers
 
 log = logging.getLogger("frankenDoodle.summarize")
 
@@ -37,6 +37,13 @@ def _parse_timestamp_seconds(value: object) -> float:
 # --------------------------------------------------------------------------- #
 # Semantic planning helpers (full transcript + slide timeline)
 # --------------------------------------------------------------------------- #
+def _slide_label(slide: Slide) -> str:
+    """`SLIDE 3`, or `SLIDE 3 (board)` when the pane the frame came from is known."""
+    if slide.pane:
+        return f"SLIDE {slide.index} ({slide.pane})"
+    return f"SLIDE {slide.index}"
+
+
 def build_plan_transcript(
     transcript: Transcript,
     slides: list[Slide],
@@ -51,13 +58,16 @@ def build_plan_transcript(
             spans = ", ".join(
                 f"{fmt_ts(start, True)}-{fmt_ts(end, True)}" for start, end in slide.occurrences
             )
-            lines.append(f"SLIDE {slide.index}: {spans} ({round(slide.start)}s-{round(slide.end)}s)")
+            lines.append(
+                f"{_slide_label(slide)}: {spans} ({round(slide.start)}s-{round(slide.end)}s)"
+            )
         lines.append("")
 
     events: list[tuple[float, int, str]] = []
     for slide in slides:
+        label = _slide_label(slide)
         for start, _end in slide.occurrences:
-            events.append((start, 0, f"[SLIDE {slide.index} @ {fmt_ts(start, True)} ({round(start)}s)]"))
+            events.append((start, 0, f"[{label} @ {fmt_ts(start, True)} ({round(start)}s)]"))
     for segment in transcript.segments:
         text = segment.text.strip()
         if text:
@@ -80,6 +90,12 @@ def build_plan_transcript(
     return "\n".join(lines).strip() + "\n"
 
 
+def _is_left_out(plan_entry: dict) -> bool:
+    """Breaks (`skip`) and course logistics (`kind: admin`) never become note sections."""
+    is_logistics = str(plan_entry.get("kind") or "").strip().lower() == "admin"
+    return bool(plan_entry.get("skip")) or is_logistics
+
+
 def build_sections_from_plan(
     transcript: Transcript,
     slides: list[Slide],
@@ -92,7 +108,7 @@ def build_sections_from_plan(
 
     active_entries: list[dict] = []
     for raw in raw_entries:
-        if not isinstance(raw, dict) or raw.get("skip"):
+        if not isinstance(raw, dict) or _is_left_out(raw):
             continue
         start = _parse_timestamp_seconds(raw["start"])
         end = _parse_timestamp_seconds(raw["end"])
@@ -104,7 +120,6 @@ def build_sections_from_plan(
                 "end": end,
                 "title": str(raw.get("title") or "").strip(),
                 "summary": str(raw.get("summary") or "").strip(),
-                "kind": str(raw.get("kind") or "content").strip().lower(),
                 "slide_indices": [
                     int(idx) for idx in (raw.get("slide_indices") or []) if isinstance(idx, int)
                 ],
@@ -159,7 +174,6 @@ def build_sections_from_plan(
                 "index": new_index,
                 "planned_title": entry["title"],
                 "summary": entry["summary"],
-                "kind": entry["kind"],
             }
         )
 
@@ -177,9 +191,7 @@ def build_sections(transcript: Transcript, slides: list[Slide], cfg: Settings) -
         return _sections_from_time(transcript, cfg)
 
     timeline = sorted(
-        (start, end, slide.index)
-        for slide in slides
-        for start, end in slide.occurrences
+        (start, end, slide.index) for slide in slides for start, end in slide.occurrences
     )
     starts = [item[0] for item in timeline]
     buckets: list[list[str]] = [[] for _ in timeline]
@@ -306,6 +318,23 @@ def _merge_tiny(sections: list[Section], cfg: Settings) -> list[Section]:
 # --------------------------------------------------------------------------- #
 # Parsing & Document Assembly
 # --------------------------------------------------------------------------- #
+_CODE_FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
+_TOP_HEADING_RE = re.compile(r"^#{1,3}\s+")
+
+
+def toggle_code_fence(line: str, active_fence: str) -> tuple[bool, str]:
+    """`(is_fence_line, active_fence)` after `line`; `active_fence` is "`", "~" or "" outside code."""
+    match = _CODE_FENCE_RE.match(line)
+    if not match:
+        return False, active_fence
+    fence_char = match.group(1)[0]
+    if not active_fence:
+        return True, fence_char
+    if fence_char == active_fence:
+        return True, ""
+    return False, active_fence
+
+
 def parse_section_answer(raw: str, sec: Section) -> tuple[str, str]:
     raw = (raw or "").strip()
     match = TITLE_RE.search(raw)
@@ -320,20 +349,30 @@ def parse_section_answer(raw: str, sec: Section) -> tuple[str, str]:
         title = (first[:70] + "…") if len(first) > 70 else first
     if not title:
         title = f"{fmt_ts(sec.start, True)} – {fmt_ts(sec.end, True)}"
-    body = re.sub(r"^(#{1,3})\s+", "#### ", body, flags=re.MULTILINE)
-    return title.rstrip(".").strip(), body
+    return title.rstrip(".").strip(), _demote_headings(body)
+
+
+def _demote_headings(body: str) -> str:
+    """Turn `#`..`###` headings into `####`, leaving `#` comments inside code fences alone."""
+    lines: list[str] = []
+    active_fence = ""
+    for line in body.splitlines():
+        is_fence_line, active_fence = toggle_code_fence(line, active_fence)
+        if not is_fence_line and not active_fence:
+            line = _TOP_HEADING_RE.sub("#### ", line)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def build_digest(sections: list[Section], limit_per_section: int = 700) -> str:
     """Build a compact truncated excerpt of all sections."""
     parts = []
     for sec in sections:
-        body = re.sub(r"\n{2,}", "\n", remove_slide_markers(sec.body_md)).strip()
+        body = re.sub(r"\n{2,}", "\n", remove_markers(sec.body_md)).strip()
         if limit_per_section > 0 and len(body) > limit_per_section:
             body = body[:limit_per_section].rsplit(" ", 1)[0] + "…"
         parts.append(
-            f"[{sec.index}] {fmt_ts(sec.start, True)}–{fmt_ts(sec.end, True)} "
-            f"{sec.title}\n{body}"
+            f"[{sec.index}] {fmt_ts(sec.start, True)}–{fmt_ts(sec.end, True)} {sec.title}\n{body}"
         )
     return "\n\n".join(parts)
 
@@ -345,7 +384,7 @@ def build_full_digest(
     """Build a full-text compilation of all sections for consistency review and digest writing."""
     parts = []
     for sec in sections:
-        body = remove_slide_markers(sec.body_md).strip()
+        body = remove_markers(sec.body_md).strip()
         parts.append(
             f"=== SECTION {sec.index} ({fmt_ts(sec.start, True)}–{fmt_ts(sec.end, True)}): "
             f"{sec.title} ===\n{body}"
@@ -378,9 +417,7 @@ def _marker(line: str) -> tuple[str | None, str]:
         return None, ""
     stripped = line.strip()
     header_like = (
-        stripped.startswith(("#", "*"))
-        or not rest.strip()
-        or ":" in stripped[: len(raw_name) + 4]
+        stripped.startswith(("#", "*")) or not rest.strip() or ":" in stripped[: len(raw_name) + 4]
     )
     return (name, rest) if header_like else (None, "")
 
@@ -425,7 +462,7 @@ def parse_digest(raw: str) -> dict:
             glossary.append((term, match.group(2).strip()))
 
     return {
-        "title": (title[0].strip(" *#\"«»:").strip()[:120] if title else ""),
+        "title": (title[0].strip(' *#"«»:').strip()[:120] if title else ""),
         "abstract": joined("ABSTRACT"),
         "outline": outline,
         "glossary": glossary,

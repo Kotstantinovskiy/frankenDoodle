@@ -227,6 +227,45 @@ def test_crop_borders_removes_letterbox(tmp_path):
     assert 795 <= width <= 810 and 595 <= height <= 610
 
 
+def test_crop_borders_removes_noisy_dark_chrome_and_shadow_line(tmp_path):
+    """Compression noise on row 0 and a 1px black shadow line must not defeat cropping."""
+    from PIL import Image as PILImage
+
+    from frankendoodle.video.slides import crop_borders
+
+    canvas = np.full((630, 1000), 50, dtype=np.uint8)
+    canvas[0, :120] = 92  # bright 1px outer compression edge noise exceeding dark tolerance
+    canvas[:, -1] = 52
+    canvas[200, -1] = 155  # single-pixel video edge artifact
+    canvas[37, 14:986] = 0  # 1px black separator shadow between chrome and slide
+    canvas[38:590, 14:986] = 255  # white slide
+    canvas[120:160, 100:700] = 20  # slide title text
+    path = tmp_path / "noisy_slide.png"
+    PILImage.fromarray(canvas).save(path)
+
+    box = crop_borders(path)
+    assert box == (14, 38, 986, 590)
+    with PILImage.open(path) as img:
+        assert img.size == (972, 552)
+
+
+def test_crop_borders_removes_asymmetric_top_bar_only(tmp_path):
+    """A dark bar on a single side (e.g. player header) must still be trimmed."""
+    from PIL import Image as PILImage
+
+    from frankendoodle.video.slides import crop_borders
+
+    canvas = np.full((600, 960), 255, dtype=np.uint8)
+    canvas[:36, :] = 50
+    canvas[0, :100] = 90
+    canvas[36, :] = 0
+    path = tmp_path / "top_bar.png"
+    PILImage.fromarray(canvas).save(path)
+
+    box = crop_borders(path)
+    assert box == (0, 37, 960, 600)
+
+
 def test_crop_borders_leaves_full_frame_slide_alone(tmp_path):
     """Слайд без полей трогать нечего."""
     from PIL import Image as PILImage
@@ -251,6 +290,40 @@ def test_crop_borders_does_not_eat_the_slide(tmp_path):
     path = tmp_path / "slide.png"
     PILImage.fromarray(canvas).save(path)
     assert not crop_borders(path)
+
+
+def test_crop_borders_keeps_the_sparse_title_of_a_dark_slide(tmp_path):
+    """Thin light text on a dark slide is content, not a letterbox band."""
+    from PIL import Image as PILImage
+
+    from frankendoodle.video.slides import crop_borders
+
+    canvas = np.full((720, 1280), 20, dtype=np.uint8)
+    canvas[60:100, 300:700:12] = 255  # title: thin vertical strokes, a few percent of each row
+    canvas[200:650, 100:1180] = 230  # bright figure below
+    path = tmp_path / "dark_slide.png"
+    PILImage.fromarray(canvas).save(path)
+
+    box = crop_borders(path)
+
+    assert box is None or box[1] <= 60
+
+
+def test_crop_borders_keeps_a_small_page_number_in_the_corner(tmp_path):
+    """A solid white frame is trimmed, but small content near the edge stays."""
+    from PIL import Image as PILImage
+
+    from frankendoodle.video.slides import crop_borders
+
+    canvas = np.full((720, 1280), 255, dtype=np.uint8)
+    canvas[100:600, 100:1180] = 120  # main content
+    canvas[680:696, 1230:1246] = 0  # page number, about 1% of its rows
+    path = tmp_path / "white_slide.png"
+    PILImage.fromarray(canvas).save(path)
+
+    box = crop_borders(path)
+
+    assert box is None or (box[2] >= 1246 and box[3] >= 696)
 
 
 def test_is_progressive_build_direction():

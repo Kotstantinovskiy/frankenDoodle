@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .slide_placement import parse_slide_marker
+from .slide_placement import parse_figure_marker, parse_slide_marker
 
 
 # --------------------------------------------------------------------------- #
@@ -25,14 +25,14 @@ class Run:
     math: bool = False
 
 
-_PROTECTED = re.compile(
-    r"(?P<code>`+)(?P<code_body>.+?)(?P=code)"
-    r"|\\\((?P<math_paren>.+?)\\\)"
+INLINE_CODE_PATTERN = r"(?P<code>`+)(?P<code_body>.+?)(?P=code)"
+INLINE_MATH_PATTERN = (
+    r"\\\((?P<math_paren>.+?)\\\)"
     # формула не начинается и не заканчивается пробелом — иначе «5 $ и 10 $»
     # из текста про деньги превращается в математику
-    r"|(?<![\\$])\$(?P<math_dollar>(?:\\[^\n]|[^\s$\\])(?:\\.|[^$\\\n])*?)(?<!\s)\$(?!\$)",
-    re.DOTALL,
+    r"|(?<![\\$])\$(?P<math_dollar>(?:\\[^\n]|[^\s$\\])(?:\\.|[^$\\\n])*?)(?<!\s)\$(?!\$)"
 )
+_PROTECTED = re.compile(f"{INLINE_CODE_PATTERN}|{INLINE_MATH_PATTERN}", re.DOTALL)
 _BOLD = re.compile(r"(?<!\*)\*\*(?P<b>[^*]+?)\*\*(?!\*)|__(?P<b2>[^_]+?)__")
 _ITALIC = re.compile(r"(?<![\*\w])\*(?P<i>[^*\n]+?)\*(?!\*)|(?<![_\w])_(?P<i2>[^_\n]+?)_(?!\w)")
 
@@ -182,7 +182,31 @@ class SlideBlock:
     caption: str
 
 
-Block = Heading | Paragraph | ListBlock | CodeBlock | MathBlock | TableBlock | Rule | SlideBlock
+@dataclass
+class FigureBlock:
+    name: str
+    caption: str
+
+
+@dataclass
+class QuoteBlock:
+    """An aside set off by a vertical bar: `>` lines, e.g. an on-topic question from the audience."""
+
+    blocks: list[Block]
+
+
+Block = (
+    Heading
+    | Paragraph
+    | ListBlock
+    | CodeBlock
+    | MathBlock
+    | TableBlock
+    | Rule
+    | SlideBlock
+    | FigureBlock
+    | QuoteBlock
+)
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 _BULLET = re.compile(r"^(\s*)[-*+•]\s+(.*)$")
@@ -190,6 +214,7 @@ _ORDERED = re.compile(r"^(\s*)(\d+)[.)]\s+(.*)$")
 _RULE = re.compile(r"^\s*([-*_])\1{2,}\s*$")
 _FENCE = re.compile(r"^\s*```+\s*(\S*)\s*$")
 _TABLE_SEP = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
+_QUOTE_PREFIX = re.compile(r"^>\s?")
 # `\[` и `\]` как границы выключной формулы; `\\[2pt]` (межстрочный интервал
 # внутри матриц) под это не подпадает
 _BRACKET_MATH = re.compile(r"(?<!\\)\\[\[\]]")
@@ -235,6 +260,22 @@ def parse_markdown(text: str) -> list[Block]:
             flush_para()
             blocks.append(SlideBlock(*slide))
             i += 1
+            continue
+
+        figure = parse_figure_marker(line)
+        if figure:
+            flush_para()
+            blocks.append(FigureBlock(*figure))
+            i += 1
+            continue
+
+        if stripped.startswith(">"):
+            flush_para()
+            quoted: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                quoted.append(_QUOTE_PREFIX.sub("", lines[i].strip(), count=1))
+                i += 1
+            blocks.append(QuoteBlock(parse_markdown("\n".join(quoted))))
             continue
 
         fence = _FENCE.match(line)
@@ -343,7 +384,9 @@ def _promote_lead(block: Block) -> Block:
     text = "".join(run.text for run in block.runs).strip()
     if not text or len(text) > 90 or text.endswith((".", "!", "?")):
         return block
-    return Heading(5, [Run(run.text, italic=run.italic, math=run.math, code=run.code) for run in block.runs])
+    return Heading(
+        5, [Run(run.text, italic=run.italic, math=run.math, code=run.code) for run in block.runs]
+    )
 
 
 def _split_display_line(line: str) -> list[str]:

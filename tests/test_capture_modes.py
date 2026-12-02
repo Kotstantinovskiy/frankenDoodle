@@ -81,8 +81,10 @@ def test_board_mode_survives_a_recording_without_erasures():
     assert periodic_runs(times, smalls, cfg, interval=20.0)
 
 
-def test_board_capture_keeps_the_raw_anchor_for_one_cleanup_pass(tmp_path: Path, monkeypatch):
-    """Извлечение сохраняет опорный кадр; SAM и медиана работают только в clean."""
+def test_board_capture_saves_the_anchor_frame_without_border_cropping(
+    tmp_path: Path, monkeypatch
+):
+    """Доска сохраняется опорным кадром: поиск полей срезал бы её чистые края."""
     small = board_small(4)
     run = slides.Run(0.0, 10.0, 0, small, 5.0, [(0.0, 10.0)])
     events: list[str] = []
@@ -100,7 +102,7 @@ def test_board_capture_keeps_the_raw_anchor_for_one_cleanup_pass(tmp_path: Path,
         slides,
         "crop_borders",
         lambda *_a, **_k: (_ for _ in ()).throw(
-            AssertionError("после SAM/для доски старая обрезка не вызывается")
+            AssertionError("для доски поиск полей не вызывается")
         ),
     )
 
@@ -295,4 +297,3 @@ def test_extract_slides_keeps_only_the_material_pane(tmp_path, monkeypatch):
     with Image.open(result[0].image) as img:
         assert img.size == (200, 200)
         assert img.getpixel((10, 10)) == (250, 250, 250)  # камеры слева больше нет
-    assert result[0].crop == (200, 0, 400, 200)

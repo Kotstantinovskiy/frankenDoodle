@@ -167,12 +167,14 @@ def merge_slides(
     slides: list[Slide],
     same: set[tuple[int, int]],
     preferred: set[int] | None = None,
-    occluded: set[int] | None = None,
     drift_limit: float = 0.0,
 ) -> list[Slide]:
-    """Collapse linked duplicate slides into single representatives with combined intervals."""
+    """Collapse linked duplicate slides into single representatives with combined intervals.
+
+    A group keeps a printable frame when it has one, so a poorly captured duplicate never
+    replaces a clean one.
+    """
     preferred = preferred or set()
-    occluded = occluded or set()
     parent = {slide.index: slide.index for slide in slides}
 
     def find(index: int) -> int:
@@ -200,12 +202,13 @@ def merge_slides(
             continue
         members = pieces[slide.index]
         slide.occurrences = sorted({occ for member in members for occ in member.occurrences})
-        open_frames = [member for member in members if member.index not in occluded] or members
-        chosen = [member for member in open_frames if member.index in preferred]
-        best = chosen[-1] if chosen else open_frames[-1]
+        printable = [member for member in members if not member.is_reference_only] or members
+        chosen = [member for member in printable if member.index in preferred]
+        best = chosen[-1] if chosen else printable[-1]
         slide.image = best.image
         slide.captured_at = best.captured_at
         slide.phash = best.phash
+        slide.is_reference_only = best.is_reference_only
         merged.append(slide)
 
     for position, slide in enumerate(merged, 1):

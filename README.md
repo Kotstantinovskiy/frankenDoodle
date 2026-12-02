@@ -12,8 +12,7 @@ uv sync
 - `ffmpeg` обязателен для извлечения звука и кадров.
 - `tectonic` — лёгкий компилятор LaTeX (~30 МБ); без него PDF соберётся запасным движком ReportLab.
 - На Apple Silicon `parakeet-mlx` ставится автоматически через `uv sync`.
-- Для удаления лектора с доски и тесной обрезки кадров через SAM 2 на macOS/CPU: `uv sync --extra sam` и `uv run hf download facebook/sam2.1-hiera-tiny`.
-- На Linux/Windows с NVIDIA GPU для Parakeet и SAM 2 установите `uv sync --extra cuda`.
+- На Linux/Windows с NVIDIA GPU для Parakeet установите `uv sync --extra cuda`.
 
 ## Использование через Claude Code или Antigravity
 
@@ -27,11 +26,11 @@ uv sync
 1. `prepare` — `ffprobe`, извлечение звука, кэшированная расшифровка Parakeet и превью-сетка из 6 кадров.
 2. Оценка компоновки кадра по одной превью-картинке (`slides`, `board`, `screencast`, `talking`, опциональная область обрезки).
 3. `extract-slides` — детерминированная нарезка кандидатов и склейка контакт-листов 3×3.
-4. Быстрый субагент просматривает контакт-листы и сохраняет `dedup_decisions.json`.
+4. Быстрый субагент просматривает контакт-листы и сохраняет `dedup_decisions.json`, заодно помечая плохо снятые слайды (`poor`).
 5. `apply-dedup` — объединяет слайды, делает лёгкие JPEG-копии для субагентов (полные PNG остаются для PDF) и строит `plan_input.txt` с маркерами слайдов внутри речи.
 6. Быстрый текстовый субагент читает `plan_input.txt` и составляет семантический `plan.json` (границы глав строго по смене тем, единые обозначения формул, фильтрация перерывов и оргвопросов).
 7. `build-sections` — нарезает транскрипт и генерирует для каждой главы `context.md` с картой соседних глав и общими обозначениями.
-8. Параллельные субагенты пишут разделы в `agent/sections/output/section_NNN.md`.
+8. Параллельные субагенты пишут разделы в `agent/sections/output/section_NNN.md`. Кадры доски в PDF не идут: формулы с них переписываются в текст, полезные рисунки перерисовываются в SVG (`agent/figures/`), а слишком сложный рисунок вставляется кадром.
 9. `digest-input` — валидирует все разделы и собирает полный текст конспекта для финальной вычитки стыков и написания `digest.md` (название, аннотация, план, словарь).
 10. `render` — собирает `.pdf`, `.md`, `.tex`, `_transcript.txt`, `document.json` и `run.json`.
 
@@ -42,8 +41,8 @@ uv sync
 ```bash
 uv run frankenDoodle prepare lecture.mp4 --language ru
 uv run frankenDoodle extract-slides <work_dir> --mode slides
-# опционально для доски (SAM 2): удаление лектора и обрезка по рамкам из regions.json
-uv run frankenDoodle clean-slides <work_dir> --regions <work_dir>/agent/regions.json
+# или для составного кадра (презентация справа + доска слева):
+uv run frankenDoodle extract-slides <work_dir> --pane slides:478,0,1000,1000 --pane board:0,0,475,1000
 uv run frankenDoodle apply-dedup <work_dir> --decisions <work_dir>/agent/dedup_decisions.json
 uv run frankenDoodle build-sections <work_dir> --plan <work_dir>/agent/plan.json
 uv run frankenDoodle digest-input <work_dir>

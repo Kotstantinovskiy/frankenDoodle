@@ -8,15 +8,19 @@ while delegating visual review, semantic chapter planning, and note writing to t
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import shutil
 import sys
+from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
 from PIL import Image
 
-from .ai import dedup, summarize, transcribe as asr
+from .ai import dedup, lint, summarize
+from .ai import transcribe as asr
 from .core import languages
 from .core.config import DEFAULT_LLM_LABEL, Settings
 from .core.models import MediaInfo, Section, Slide, Transcript
@@ -29,9 +33,9 @@ from .core.utils import (
 )
 from .pipeline import render_document, work_dir_for
 from .render.slide_placement import normalize_slide_markers
-from .video import cleanup as cleanup_mod
 from .video import content as content_mod
-from .video import media, slides as slides_mod
+from .video import media
+from .video import slides as slides_mod
 
 log = logging.getLogger("frankenDoodle.skill_cli")
 
@@ -42,10 +46,18 @@ DEFAULT_SHEET_CELL_WIDTH = 720
 DEFAULT_SECTION_CHARS = 12000
 DEFAULT_MAX_SLIDES_PER_SECTION = 6
 DEFAULT_VIEW_WIDTH = 1100
+# a narrower pane would ask for a frame grab more than five times wider than the default
+MIN_PANE_WIDTH_FRACTION = 0.2
+FIGURES_DIR_NAME = "figures"
 
 
 def _agent_dir(work_dir: Path) -> Path:
     return ensure_dir(work_dir / AGENT_DIR_NAME)
+
+
+def _figures_dir(work_dir: Path) -> Path:
+    """Folder with the SVG figures the note writers draw, shared by every section."""
+    return ensure_dir(_agent_dir(work_dir) / FIGURES_DIR_NAME)
 
 
 def _load_meta(work_dir: Path) -> dict:
@@ -81,7 +93,7 @@ def _load_transcript(meta: dict) -> Transcript:
     return Transcript.from_dict(cached)
 
 
-def parse_region_arg(raw: str | None) -> tuple[float, float, float, float] | None:
+def parse_region_arg(raw: str | None) -> media.Region | None:
     """Parse `x1,y1,x2,y2` (0..1000 or 0..1) into a normalized pane tuple."""
     if not raw or not raw.strip():
         return None
@@ -100,6 +112,21 @@ def parse_region_arg(raw: str | None) -> tuple[float, float, float, float] | Non
             f"region area {area:.2f} is outside [{content_mod.MIN_PANE_AREA}, {content_mod.MAX_PANE_AREA}]"
         )
     return region
+
+
+def parse_pane_arg(raw: str) -> tuple[str, media.Region]:
+    """Parse `<mode>:<x1>,<y1>,<x2>,<y2>` into `(capture_mode, normalized_region)`."""
+    if ":" not in raw:
+        raise ValueError(f"pane `{raw}` must have format `mode:x1,y1,x2,y2`")
+    raw_mode, raw_coords = raw.split(":", 1)
+    mode = raw_mode.strip().lower()
+    pane_modes = set(content_mod.MODE_FOR_KIND.values())
+    if mode not in pane_modes:
+        raise ValueError(f"pane mode `{mode}` must be one of: {', '.join(sorted(pane_modes))}")
+    region = parse_region_arg(raw_coords)
+    if region is None:
+        raise ValueError(f"pane `{raw}` is missing coordinates")
+    return mode, region
 
 
 def prepare_media(video: Path, cfg: Settings) -> dict:
@@ -166,39 +193,32 @@ def prepare_media(video: Path, cfg: Settings) -> dict:
     }
 
 
-def extract_candidate_slides(
+def _count_panes(slides: list[Slide]) -> dict[str, int]:
+    """Slide count per pane (capture mode)."""
+    return dict(Counter(slide.pane for slide in slides))
+
+
+def _extract_single_pane(
+    video: Path,
+    info: MediaInfo,
     work_dir: Path,
     cfg: Settings,
     *,
     mode: str,
-    region: tuple[float, float, float, float] | None = None,
-    sheet_size: int = DEFAULT_SHEET_SIZE,
-    sheet_cols: int = DEFAULT_SHEET_COLS,
-    cell_width: int = DEFAULT_SHEET_CELL_WIDTH,
-) -> dict:
-    """Extract candidate slides deterministically and stitch numbered contact sheets for review."""
-    meta = _load_meta(work_dir)
-    info = _info_from_meta(meta)
-    video = Path(meta["video"])
-    agent_dir = _agent_dir(work_dir)
+    region: media.Region | None,
+) -> list[Slide]:
+    """Extract one pane; board snapshots come back marked as reference-only material."""
+    pane_cfg = dataclasses.replace(cfg, capture_mode=mode)
+    if region is not None and info.width > 0:
+        pane_width_fraction = max(MIN_PANE_WIDTH_FRACTION, region[2] - region[0])
+        pane_cfg.slide_max_width = min(
+            info.width,
+            round(cfg.slide_max_width / pane_width_fraction),
+        )
 
-    if mode not in content_mod.MODE_FOR_KIND:
-        raise ValueError(f"Unsupported capture mode `{mode}`; choose from {content_mod.KINDS}")
-
-    if mode == "talking" or not info.has_video:
-        write_json(agent_dir / "raw_slides.json", [])
-        write_json(agent_dir / "dedup_sheets.json", [])
-        return {
-            "work_dir": str(work_dir),
-            "mode": mode,
-            "raw_slides": 0,
-            "sheets": [],
-        }
-
-    capture_mode = content_mod.MODE_FOR_KIND[mode]
-    cfg.capture_mode = capture_mode
-    layout_tag = capture_mode + (f"_r{text_key(region)[:8]}" if region else "")
-    slides_cache = work_dir / f"slides_{cfg.slides_key()}_{layout_tag}.json"
+    layout_tag = mode + (f"_r{text_key(region)[:8]}" if region else "")
+    slides_dir = work_dir / f"slides_{pane_cfg.slides_key()}_{layout_tag}"
+    slides_cache = slides_dir.with_suffix(".json")
 
     slides: list[Slide] = []
     cached = read_json(slides_cache)
@@ -211,17 +231,75 @@ def extract_candidate_slides(
         slides = slides_mod.extract_slides(
             video,
             info,
-            cfg,
-            work_dir / f"slides_{cfg.slides_key()}_{layout_tag}",
-            mode=capture_mode,
+            pane_cfg,
+            slides_dir,
+            mode=mode,
             region=region,
         )
         write_json(slides_cache, [slide.to_dict() for slide in slides])
 
-    write_json(agent_dir / "raw_slides.json", [slide.to_dict() for slide in slides])
-    (agent_dir / "occluded.json").unlink(missing_ok=True)
-    sheets_meta = _build_contact_sheets(
-        slides,
+    for slide in slides:
+        slide.pane = mode
+        slide.is_reference_only = mode == "board"
+    return slides
+
+
+def panes_for_mode(mode: str, region: media.Region | None) -> list[tuple[str, media.Region | None]]:
+    """The one pane that `--mode` and `--region` describe; a talking-head lecture has none."""
+    if mode == "talking":
+        return []
+    return [(content_mod.MODE_FOR_KIND[mode], region)]
+
+
+def extract_candidate_slides(
+    work_dir: Path,
+    cfg: Settings,
+    *,
+    panes: Sequence[tuple[str, media.Region | None]],
+    sheet_size: int = DEFAULT_SHEET_SIZE,
+    sheet_cols: int = DEFAULT_SHEET_COLS,
+    cell_width: int = DEFAULT_SHEET_CELL_WIDTH,
+) -> dict:
+    """Extract candidate slides for each `(capture_mode, region)` pane and stitch contact sheets."""
+    meta = _load_meta(work_dir)
+    info = _info_from_meta(meta)
+    video = Path(meta["video"])
+    agent_dir = _agent_dir(work_dir)
+
+    pane_modes = [pane_mode for pane_mode, _ in panes]
+    if len(set(pane_modes)) < len(pane_modes):
+        raise ValueError("each `--pane` needs its own mode; merge panes of the same mode into one")
+    reported_panes = [
+        {"mode": pane_mode, "region": pane_region} for pane_mode, pane_region in panes
+    ]
+
+    if not panes or not info.has_video:
+        write_json(agent_dir / "raw_slides.json", [])
+        write_json(agent_dir / "dedup_sheets.json", [])
+        return {
+            "work_dir": str(work_dir),
+            "panes": reported_panes,
+            "raw_slides": 0,
+            "sheets": [],
+        }
+
+    all_slides: list[Slide] = []
+    for pane_mode, pane_region in panes:
+        pane_slides = _extract_single_pane(
+            video,
+            info,
+            work_dir,
+            cfg,
+            mode=pane_mode,
+            region=pane_region,
+        )
+        all_slides.extend(pane_slides)
+    for position, slide in enumerate(all_slides, 1):
+        slide.index = position
+
+    write_json(agent_dir / "raw_slides.json", [slide.to_dict() for slide in all_slides])
+    sheets_meta = _build_contact_sheets_by_pane(
+        all_slides,
         agent_dir / "dedup_sheets",
         sheet_size=sheet_size,
         sheet_cols=sheet_cols,
@@ -230,15 +308,15 @@ def extract_candidate_slides(
     write_json(agent_dir / "dedup_sheets.json", sheets_meta)
     return {
         "work_dir": str(work_dir),
-        "mode": capture_mode,
-        "region": list(region) if region else None,
-        "raw_slides": len(slides),
+        "panes": reported_panes,
+        "raw_slides": len(all_slides),
+        "pane_counts": _count_panes(all_slides),
         "sheets": sheets_meta,
         "decisions_output": str(agent_dir / "dedup_decisions.json"),
     }
 
 
-def _build_contact_sheets(
+def _build_contact_sheets_by_pane(
     slides: list[Slide],
     sheets_dir: Path,
     *,
@@ -246,107 +324,35 @@ def _build_contact_sheets(
     sheet_cols: int,
     cell_width: int,
 ) -> list[dict]:
+    """Build contact sheets within each pane separately so boards and slides never mix."""
     ensure_dir(sheets_dir)
     for stale in sheets_dir.glob("sheet_*.jpg"):
         stale.unlink(missing_ok=True)
-    windows = dedup.chain_windows(slides, sheet_size) if slides else []
+
+    grouped: dict[str, list[Slide]] = {}
+    for slide in slides:
+        grouped.setdefault(slide.pane, []).append(slide)
+
     sheets_meta: list[dict] = []
-    for i, batch in enumerate(windows, 1):
-        sheet_path = dedup.compose_sheet(
-            [Path(slide.image) for slide in batch],
-            sheets_dir / f"sheet_{i:03d}.jpg",
-            cell_width=cell_width,
-            cols=sheet_cols,
-        )
-        sheets_meta.append(
-            {
-                "sheet_index": i,
+    sheet_index = 0
+    for pane_name, pane_slides in grouped.items():
+        for batch in dedup.chain_windows(pane_slides, sheet_size):
+            sheet_index += 1
+            sheet_path = dedup.compose_sheet(
+                [Path(slide.image) for slide in batch],
+                sheets_dir / f"sheet_{sheet_index:03d}.jpg",
+                cell_width=cell_width,
+                cols=sheet_cols,
+            )
+            entry = {
+                "sheet_index": sheet_index,
+                "pane": pane_name,
                 "image": str(sheet_path),
                 "slide_indices": [slide.index for slide in batch],
                 "count": len(batch),
             }
-        )
+            sheets_meta.append(entry)
     return sheets_meta
-
-
-def clean_candidate_slides(
-    work_dir: Path,
-    cfg: Settings,
-    *,
-    regions_path: Path,
-    target: str = "raw",
-    remove_person: bool = True,
-    crop_material: bool = True,
-    sheet_size: int = DEFAULT_SHEET_SIZE,
-    sheet_cols: int = DEFAULT_SHEET_COLS,
-    cell_width: int = DEFAULT_SHEET_CELL_WIDTH,
-    view_width: int = DEFAULT_VIEW_WIDTH,
-) -> dict:
-    """Remove lecturer with SAM 2 temporal median and crop slides tightly using agent regions JSON."""
-    if target not in ("raw", "final"):
-        raise ValueError("target must be `raw` or `final`")
-    meta = _load_meta(work_dir)
-    video = Path(meta["video"])
-    agent_dir = _agent_dir(work_dir)
-
-    slides_file = agent_dir / ("raw_slides.json" if target == "raw" else "slides.json")
-    raw_slides_data = read_json(slides_file)
-    if not isinstance(raw_slides_data, list):
-        raise FileNotFoundError(
-            f"{slides_file}: missing slide list for target `{target}`, run prior stage first"
-        )
-    slides = [Slide.from_dict(item) for item in raw_slides_data]
-    if not slides:
-        return {
-            "work_dir": str(work_dir),
-            "target": target,
-            "slides": 0,
-            "occluded": [],
-            "warnings": [],
-        }
-
-    raw_regions = read_json(regions_path)
-    if raw_regions is None:
-        raise FileNotFoundError(f"{regions_path}: regions JSON file not found or invalid")
-    regions_map = cleanup_mod.load_regions_map(raw_regions, [slide.index for slide in slides])
-
-    cleanup_mod.stage_copies(slides, work_dir / f"clean_agent_{target}")
-    warnings, occluded = cleanup_mod.clean_slides(
-        slides,
-        video,
-        regions_map,
-        cfg,
-        agent_dir / f"clean_cache_{target}",
-        remove_person=remove_person,
-        crop_material=crop_material,
-    )
-    write_json(slides_file, [slide.to_dict() for slide in slides])
-
-    payload: dict = {
-        "work_dir": str(work_dir),
-        "target": target,
-        "slides": len(slides),
-        "occluded": sorted(occluded),
-        "warnings": warnings,
-    }
-    if target == "raw":
-        write_json(agent_dir / "occluded.json", sorted(occluded))
-        sheets_meta = _build_contact_sheets(
-            slides,
-            agent_dir / "dedup_sheets",
-            sheet_size=sheet_size,
-            sheet_cols=sheet_cols,
-            cell_width=cell_width,
-        )
-        write_json(agent_dir / "dedup_sheets.json", sheets_meta)
-        payload["sheets"] = sheets_meta
-    else:
-        views_dir = ensure_dir(agent_dir / "slides_view")
-        for slide in slides:
-            source = Path(slide.image)
-            if source.exists():
-                _make_slide_view(source, views_dir / f"slide_{slide.index:03d}.jpg", view_width)
-    return payload
 
 
 def _normalize_sheet_decisions(raw_decisions: object) -> dict[int, dict]:
@@ -364,11 +370,15 @@ def _normalize_sheet_decisions(raw_decisions: object) -> dict[int, dict]:
     return by_index
 
 
+def _parse_local_numbers(raw_numbers: object, count: int) -> set[int]:
+    """Valid 1-based contact-sheet cell numbers from a decisions list; anything else is ignored."""
+    if not isinstance(raw_numbers, list):
+        return set()
+    return {num for num in raw_numbers if isinstance(num, int) and 1 <= num <= count}
+
+
 def _parse_sheet_groups(entry: dict, count: int) -> tuple[list[tuple[list[int], int]], set[int]]:
-    discarded: set[int] = set()
-    raw_discard = entry.get("discard") or entry.get("drop") or []
-    if isinstance(raw_discard, list):
-        discarded = {num for num in raw_discard if isinstance(num, int) and 1 <= num <= count}
+    discarded = _parse_local_numbers(entry.get("discard") or entry.get("drop"), count)
 
     seen = set(discarded)
     groups: list[tuple[list[int], int]] = []
@@ -380,9 +390,7 @@ def _parse_sheet_groups(entry: dict, count: int) -> tuple[list[tuple[list[int], 
             keep = raw_group.get("keep")
         else:
             continue
-        valid = sorted(
-            {num for num in members if isinstance(num, int) and 1 <= num <= count and num not in seen}
-        )
+        valid = sorted(_parse_local_numbers(members, count) - seen)
         if not valid:
             continue
         seen.update(valid)
@@ -399,11 +407,11 @@ def _merge_from_decisions(
     sheets_meta: list[dict],
     raw_decisions: object,
     drift_limit: float,
-    occluded: set[int] | None = None,
 ) -> list[Slide]:
     by_sheet = _normalize_sheet_decisions(raw_decisions)
     same: set[tuple[int, int]] = set()
     preferred: set[int] = set()
+    poor: set[int] = set()
     reviewed: dict[int, int] = {}
     discard_votes: dict[int, int] = {}
 
@@ -413,10 +421,13 @@ def _merge_from_decisions(
         if entry is None:
             continue
         groups, local_discarded = _parse_sheet_groups(entry, len(slide_indices))
+        local_poor = _parse_local_numbers(entry.get("poor"), len(slide_indices))
         for local_number, global_index in enumerate(slide_indices, 1):
             reviewed[global_index] = reviewed.get(global_index, 0) + 1
             if local_number in local_discarded:
                 discard_votes[global_index] = discard_votes.get(global_index, 0) + 1
+            if local_number in local_poor:
+                poor.add(global_index)
         for members, keep in groups:
             first = slide_indices[members[0] - 1]
             for local_number in members[1:]:
@@ -424,13 +435,12 @@ def _merge_from_decisions(
             if len(members) > 1:
                 preferred.add(slide_indices[keep - 1])
 
-    discarded = {
-        index
-        for index, votes in discard_votes.items()
-        if votes == reviewed.get(index, 0)
-    }
+    discarded = {index for index, votes in discard_votes.items() if votes == reviewed.get(index, 0)}
     useful = [slide for slide in slides if slide.index not in discarded]
-    return dedup.merge_slides(useful, same, preferred, occluded=occluded, drift_limit=drift_limit)
+    for slide in useful:
+        if slide.index in poor:
+            slide.is_reference_only = True
+    return dedup.merge_slides(useful, same, preferred, drift_limit=drift_limit)
 
 
 def _make_slide_view(source: Path, target: Path, max_width: int) -> Path:
@@ -464,17 +474,23 @@ def apply_dedup(
     if slides and decisions_path is not None:
         raw_decisions = read_json(decisions_path)
         if raw_decisions is None:
-            raise FileNotFoundError(f"{decisions_path}: dedup decisions file not found or invalid JSON")
+            raise FileNotFoundError(
+                f"{decisions_path}: dedup decisions file not found or invalid JSON"
+            )
         sheets_meta = read_json(agent_dir / "dedup_sheets.json") or []
-        raw_occluded = read_json(agent_dir / "occluded.json") or []
-        occluded = {int(idx) for idx in raw_occluded if isinstance(idx, int)}
-        slides = _merge_from_decisions(
-            slides, sheets_meta, raw_decisions, cfg.dedup_drift, occluded=occluded
-        )
+        slides = _merge_from_decisions(slides, sheets_meta, raw_decisions, cfg.dedup_drift)
+
+    distinct_panes = {slide.pane for slide in slides if slide.pane}
+    if len(distinct_panes) > 1:
+        slides.sort(key=lambda slide: (slide.start, slide.frame_time))
+        for position, slide in enumerate(slides, 1):
+            slide.index = position
 
     write_json(agent_dir / "slides.json", [slide.to_dict() for slide in slides])
 
     views_dir = ensure_dir(agent_dir / "slides_view")
+    for stale_view in views_dir.glob("slide_*.jpg"):
+        stale_view.unlink(missing_ok=True)
     for slide in slides:
         source = Path(slide.image)
         if source.exists():
@@ -488,6 +504,8 @@ def apply_dedup(
         "work_dir": str(work_dir),
         "raw_slides": raw_count,
         "final_slides": len(slides),
+        "pane_counts": _count_panes(slides),
+        "reference_only_slides": [slide.index for slide in slides if slide.is_reference_only],
         "plan_input": str(plan_input),
         "plan_output": str(agent_dir / "plan.json"),
         "plan_chars": len(plan_text),
@@ -506,29 +524,20 @@ def _render_section_context(
         lines.append(f"# Lecture Topic\n{lecture_topic}\n")
 
     lines.append("# Global Chapter Map")
-    current_meta: dict | None = None
     for entry in sections_meta:
         marker = " [CURRENT SECTION - WRITE ONLY THIS]" if entry["index"] == section_index else ""
         summary = f" — {entry['summary']}" if entry.get("summary") else ""
-        lines.append(f"{entry['index']}. {entry.get('planned_title') or 'Untitled'}{marker}{summary}")
-        if entry["index"] == section_index:
-            current_meta = entry
+        lines.append(
+            f"{entry['index']}. {entry.get('planned_title') or 'Untitled'}{marker}{summary}"
+        )
 
     lines.append("")
-    if current_meta is not None:
-        if current_meta.get("kind") == "admin":
-            lines.append(
-                "# Section Style\n"
-                "This is an organizational/logistics section (kind=admin). "
-                "Keep it very concise: 3-5 bullet points with only concrete course details."
-            )
-        else:
-            lines.append(
-                "# Boundary Guidance\n"
-                "Do NOT repeat definitions or examples already covered in earlier chapters, "
-                "and do NOT spill into topics belonging to the next chapter."
-            )
-        lines.append("")
+    lines.append(
+        "# Boundary Guidance\n"
+        "Do NOT repeat definitions or examples already covered in earlier chapters, "
+        "and do NOT spill into topics belonging to the next chapter."
+    )
+    lines.append("")
 
     if notation:
         lines.append("# Shared Notation (use consistently)")
@@ -563,15 +572,16 @@ def build_section_packets(
     if plan_data is not None:
         sections, sections_meta = summarize.build_sections_from_plan(transcript, slides, plan_data)
         lecture_topic = str(plan_data.get("lecture_topic") or "").strip()
-        notation = [str(item).strip() for item in (plan_data.get("notation") or []) if str(item).strip()]
+        notation = [
+            str(item).strip() for item in (plan_data.get("notation") or []) if str(item).strip()
+        ]
         planning_mode = "semantic"
     else:
         sections = summarize.build_sections(transcript, slides, cfg)
         if not sections:
             raise RuntimeError("Failed to split lecture into sections; transcript appears empty")
         sections_meta = [
-            {"index": sec.index, "planned_title": "", "summary": "", "kind": "content"}
-            for sec in sections
+            {"index": sec.index, "planned_title": "", "summary": ""} for sec in sections
         ]
         lecture_topic = ""
         notation = []
@@ -579,7 +589,13 @@ def build_section_packets(
 
     input_dir = ensure_dir(agent_dir / "sections" / "input")
     output_dir = ensure_dir(agent_dir / "sections" / "output")
-    for stale in list(input_dir.glob("section_*")) + list(output_dir.glob("section_*.md")):
+    figures_dir = _figures_dir(work_dir)
+    stale_files = [
+        *input_dir.glob("section_*"),
+        *output_dir.glob("section_*.md"),
+        *figures_dir.glob("*.svg"),
+    ]
+    for stale in stale_files:
         stale.unlink(missing_ok=True)
 
     meta_by_index = {entry["index"]: entry for entry in sections_meta}
@@ -598,15 +614,18 @@ def build_section_packets(
         output_file = output_dir / f"section_{section.index:03d}.md"
         section_slides = []
         for slide_index in section.slide_indices:
-            if slide_index not in slide_by_index:
+            slide = slide_by_index.get(slide_index)
+            if slide is None:
                 continue
             view_path = views_dir / f"slide_{slide_index:03d}.jpg"
-            image_for_agent = view_path if view_path.is_file() else Path(slide_by_index[slide_index].image)
+            image_for_agent = view_path if view_path.is_file() else Path(slide.image)
             section_slides.append(
                 {
                     "index": slide_index,
+                    "pane": slide.pane,
+                    "reference_only": slide.is_reference_only,
                     "view_image": str(image_for_agent),
-                    "full_image": slide_by_index[slide_index].image,
+                    "full_image": slide.image,
                 }
             )
 
@@ -614,7 +633,6 @@ def build_section_packets(
             {
                 "index": section.index,
                 "planned_title": entry_meta["planned_title"],
-                "kind": entry_meta["kind"],
                 "start": section.start,
                 "end": section.end,
                 "timecode": f"{fmt_ts(section.start, True)} - {fmt_ts(section.end, True)}",
@@ -624,6 +642,8 @@ def build_section_packets(
                 "transcript_path": str(transcript_file),
                 "context_path": str(context_file),
                 "output_path": str(output_file),
+                "figures_dir": str(figures_dir),
+                "figure_prefix": f"sec{section.index:03d}_",
             }
         )
 
@@ -638,7 +658,9 @@ def build_section_packets(
     return manifest
 
 
-def _load_parsed_sections(work_dir: Path) -> tuple[list[Section], list[Slide]]:
+def _load_parsed_sections(
+    work_dir: Path,
+) -> tuple[list[Section], list[Slide], list[lint.RawSection]]:
     agent_dir = work_dir / AGENT_DIR_NAME
     manifest = read_json(agent_dir / "sections_manifest.json")
     if not isinstance(manifest, dict):
@@ -650,9 +672,11 @@ def _load_parsed_sections(work_dir: Path) -> tuple[list[Section], list[Slide]]:
 
     missing: list[int] = []
     sections: list[Section] = []
+    raw_sections: list[lint.RawSection] = []
     for entry in manifest["sections"]:
         output_path = Path(entry["output_path"])
-        if not output_path.is_file() or not output_path.read_text("utf-8").strip():
+        raw_md = output_path.read_text("utf-8") if output_path.is_file() else ""
+        if not raw_md.strip():
             missing.append(int(entry["index"]))
             continue
         transcript_text = Path(entry["transcript_path"]).read_text("utf-8")
@@ -663,7 +687,7 @@ def _load_parsed_sections(work_dir: Path) -> tuple[list[Section], list[Slide]]:
             slide_indices=list(entry["slide_indices"]),
             transcript_text=transcript_text,
         )
-        raw_md = output_path.read_text("utf-8")
+        raw_sections.append(lint.RawSection(section.index, raw_md, section.slide_indices))
         section.title, section.body_md = summarize.parse_section_answer(raw_md, section)
         section_slides = [
             slide_by_index[idx] for idx in section.slide_indices if idx in slide_by_index
@@ -673,17 +697,22 @@ def _load_parsed_sections(work_dir: Path) -> tuple[list[Section], list[Slide]]:
 
     if missing:
         missing_str = ", ".join(str(idx) for idx in missing)
-        raise RuntimeError(
-            f"Missing or empty section markdown outputs for sections: {missing_str}"
-        )
-    return sections, slides
+        raise RuntimeError(f"Missing or empty section markdown outputs for sections: {missing_str}")
+    return sections, slides, raw_sections
 
 
 def prepare_digest_input(work_dir: Path) -> dict:
-    """Validate section outputs and build a full-text compilation for review and digest writing."""
-    sections, _ = _load_parsed_sections(work_dir)
+    """Validate and lint section outputs, then build a full-text compilation for review and digest."""
+    sections, slides, raw_sections = _load_parsed_sections(work_dir)
     agent_dir = _agent_dir(work_dir)
-    digest_text = summarize.build_full_digest(sections)
+    issues = lint.lint_sections(
+        raw_sections,
+        reference_only_slides={slide.index for slide in slides if slide.is_reference_only},
+        figures_dir=_figures_dir(work_dir),
+    )
+    lint_header = lint.format_lint_report(issues)
+    digest_body = summarize.build_full_digest(sections)
+    digest_text = f"{lint_header}\n\n{digest_body}"
     input_path = agent_dir / "digest_input.txt"
     input_path.write_text(digest_text, "utf-8")
     return {
@@ -693,6 +722,8 @@ def prepare_digest_input(work_dir: Path) -> dict:
         "digest_input": str(input_path),
         "digest_output": str(agent_dir / "digest.md"),
         "titles": [section.title for section in sections],
+        "lint_issue_count": len(issues),
+        "lint_issues": [dataclasses.asdict(issue) for issue in issues],
     }
 
 
@@ -738,10 +769,11 @@ def render_from_agent(
     info = _info_from_meta(meta)
     video = Path(meta["video"])
     transcript = _load_transcript(meta)
-    sections, slides = _load_parsed_sections(work_dir)
+    sections, slides, _ = _load_parsed_sections(work_dir)
     digest = _load_digest(work_dir, digest_path)
 
     doc = summarize.assemble_document(sections, slides, digest, video.name, info.duration)
+    doc.figures_dir = str(_figures_dir(work_dir))
     result = render_document(
         doc=doc,
         transcript=transcript,
@@ -797,28 +829,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext = sub.add_parser("extract-slides", help="Extract slides and build numbered dedup sheets")
     p_ext.add_argument("work_dir", type=Path)
     p_ext.add_argument("--mode", choices=list(content_mod.KINDS), default="slides")
-    p_ext.add_argument("--region", default=None, help="Material pane x1,y1,x2,y2 (0..1000 or 0..1)")
+    pane_group = p_ext.add_mutually_exclusive_group()
+    pane_group.add_argument(
+        "--region", default=None, help="Material pane x1,y1,x2,y2 (0..1000 or 0..1)"
+    )
+    pane_group.add_argument(
+        "--pane",
+        action="append",
+        default=None,
+        help="Repeatable multi-pane spec: mode:x1,y1,x2,y2 (e.g. slides:480,0,1000,1000)",
+    )
     p_ext.add_argument("--sheet-size", type=int, default=DEFAULT_SHEET_SIZE)
     p_ext.add_argument("--sheet-cols", type=int, default=DEFAULT_SHEET_COLS)
     p_ext.add_argument("--sheet-cell-width", type=int, default=DEFAULT_SHEET_CELL_WIDTH)
     p_ext.add_argument("--no-live-mask", action="store_true")
-
-    p_clean = sub.add_parser(
-        "clean-slides",
-        help="Remove lecturer via SAM 2 temporal median and crop board frames using regions JSON",
-    )
-    p_clean.add_argument("work_dir", type=Path)
-    p_clean.add_argument("--regions", type=Path, required=True)
-    p_clean.add_argument("--target", choices=["raw", "final"], default="raw")
-    p_clean.add_argument("--no-person", action="store_true")
-    p_clean.add_argument("--no-crop", action="store_true")
-    p_clean.add_argument("--sam-device", default="auto")
-    p_clean.add_argument("--clean-window", type=float, default=150.0)
-    p_clean.add_argument("--clean-samples", type=int, default=15)
-    p_clean.add_argument("--sheet-size", type=int, default=DEFAULT_SHEET_SIZE)
-    p_clean.add_argument("--sheet-cols", type=int, default=DEFAULT_SHEET_COLS)
-    p_clean.add_argument("--sheet-cell-width", type=int, default=DEFAULT_SHEET_CELL_WIDTH)
-    p_clean.add_argument("--view-width", type=int, default=DEFAULT_VIEW_WIDTH)
 
     p_dedup = sub.add_parser("apply-dedup", help="Apply dedup decisions and write plan_input.txt")
     p_dedup.add_argument("work_dir", type=Path)
@@ -835,7 +859,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sec.add_argument("--section-chars", type=int, default=DEFAULT_SECTION_CHARS)
     p_sec.add_argument("--max-slides-per-section", type=int, default=DEFAULT_MAX_SLIDES_PER_SECTION)
 
-    p_dig = sub.add_parser("digest-input", help="Validate section outputs and build full digest input")
+    p_dig = sub.add_parser(
+        "digest-input", help="Validate section outputs and build full digest input"
+    )
     p_dig.add_argument("work_dir", type=Path)
 
     p_ren = sub.add_parser("render", help="Render final Markdown, LaTeX, PDF, and transcript")
@@ -877,36 +903,17 @@ def main(argv: list[str] | None = None) -> int:
             payload = prepare_media(args.video, cfg)
         elif args.command == "extract-slides":
             cfg = Settings(mask_live_video=not args.no_live_mask)
-            region = parse_region_arg(args.region)
+            if args.pane:
+                panes = [parse_pane_arg(spec) for spec in args.pane]
+            else:
+                panes = panes_for_mode(args.mode, parse_region_arg(args.region))
             payload = extract_candidate_slides(
                 args.work_dir.expanduser().resolve(),
                 cfg,
-                mode=args.mode,
-                region=region,
+                panes=panes,
                 sheet_size=max(2, args.sheet_size),
                 sheet_cols=max(1, args.sheet_cols),
                 cell_width=max(240, args.sheet_cell_width),
-            )
-        elif args.command == "clean-slides":
-            cfg = Settings(
-                clean_slides=True,
-                clean_person=not args.no_person,
-                clean_crop=not args.no_crop,
-                sam_device=args.sam_device,
-                clean_window=args.clean_window,
-                clean_samples=max(3, args.clean_samples),
-            )
-            payload = clean_candidate_slides(
-                args.work_dir.expanduser().resolve(),
-                cfg,
-                regions_path=args.regions.expanduser(),
-                target=args.target,
-                remove_person=not args.no_person,
-                crop_material=not args.no_crop,
-                sheet_size=max(2, args.sheet_size),
-                sheet_cols=max(1, args.sheet_cols),
-                cell_width=max(240, args.sheet_cell_width),
-                view_width=max(320, args.view_width),
             )
         elif args.command == "apply-dedup":
             cfg = Settings(dedup_drift=args.dedup_drift)

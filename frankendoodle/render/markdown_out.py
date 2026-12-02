@@ -8,7 +8,7 @@ from ..core import languages
 from ..core.config import Settings
 from ..core.models import LectureDoc
 from ..core.utils import fmt_ts
-from .slide_placement import normalize_slide_markers, parse_slide_marker
+from .slide_placement import normalize_slide_markers, parse_figure_marker, parse_slide_marker
 
 
 def to_markdown(doc: LectureDoc, cfg: Settings, image_base: Path | None = None) -> str:
@@ -46,29 +46,9 @@ def to_markdown(doc: LectureDoc, cfg: Settings, image_base: Path | None = None) 
         ]
         used_slides.update(slide.index for slide in section_slides)
         body = normalize_slide_markers(section.body_md, section_slides, section.title)
-        if cfg.include_slides_in_pdf:
-            rendered: list[str] = []
-            for line in body.splitlines():
-                marker = parse_slide_marker(line)
-                if not marker:
-                    rendered.append(line)
-                    continue
-                index, caption = marker
-                slide = doc.slide_by_index(index)
-                if not slide:
-                    continue
-                path = Path(slide.image)
-                if image_base:
-                    try:
-                        path = path.relative_to(image_base)
-                    except ValueError:
-                        pass
-                rendered += [f"![{caption}]({path.as_posix()})", f"*{caption}*"]
-            body = "\n".join(rendered)
-        else:
-            body = "\n".join(
-                line for line in body.splitlines() if not parse_slide_marker(line)
-            )
+        if not cfg.include_slides_in_pdf:
+            body = normalize_slide_markers(body, [], section.title)
+        body = _render_markers(body, doc, image_base=image_base)
         out += [body.strip(), ""]
 
     if doc.glossary:
@@ -77,6 +57,35 @@ def to_markdown(doc: LectureDoc, cfg: Settings, image_base: Path | None = None) 
         out.append("")
 
     return "\n".join(out).rstrip() + "\n"
+
+
+def _image_lines(path: Path, caption: str, image_base: Path | None) -> list[str]:
+    if image_base and path.is_relative_to(image_base):
+        path = path.relative_to(image_base)
+    return [f"![{caption}]({path.as_posix()})", f"*{caption}*"]
+
+
+def _render_markers(body: str, doc: LectureDoc, *, image_base: Path | None) -> str:
+    """Replace slide and figure markers with Markdown images."""
+    rendered: list[str] = []
+    for line in body.splitlines():
+        figure = parse_figure_marker(line)
+        if figure:
+            name, caption = figure
+            svg_path = doc.figure_path(name)
+            if svg_path:
+                rendered += _image_lines(svg_path, caption, image_base)
+            continue
+
+        slide_hit = parse_slide_marker(line)
+        if not slide_hit:
+            rendered.append(line)
+            continue
+        index, caption = slide_hit
+        slide = doc.slide_by_index(index)
+        if slide:
+            rendered += _image_lines(Path(slide.image), caption, image_base)
+    return "\n".join(rendered)
 
 
 def to_transcript_text(doc_segments, with_timecodes: bool = True) -> str:

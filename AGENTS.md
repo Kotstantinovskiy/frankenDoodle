@@ -11,12 +11,13 @@ slicing, and Markdown/LaTeX/PDF rendering live here, driven by the staged CLI in
 - `core/` holds shared configuration, dataclasses, language metadata, run-library
   helpers, and utilities.
 - `ai/` holds Parakeet ASR (`transcribe.py`), contact-sheet/group merge logic
-  (`dedup.py`), and section splitting, semantic plan slicing, and digest parsing
-  (`summarize.py`).
+  (`dedup.py`), section splitting, semantic plan slicing, and digest parsing
+  (`summarize.py`), and the static linter for agent-written sections (`lint.py`).
 - `video/` holds `ffmpeg` wrappers (`media.py`), preview grids and pane geometry
-  (`content.py`), slide detection (`slides.py`), and SAM 2 board cropping / lecturer
-  removal (`cleanup.py`, `sam2_mask.py`).
-- `render/` holds Markdown, LaTeX (`tectonic`), and ReportLab PDF renderers.
+  (`content.py`), and slide detection with border cropping (`slides.py`). Board frames are
+  reference material for the note writers, who redraw useful drawings as SVG figures.
+- `render/` holds Markdown, LaTeX (`tectonic`), and ReportLab PDF renderers, slide and
+  figure markers (`slide_placement.py`), and SVG figure loading via svglib (`figures.py`).
 - `pipeline.py` provides `work_dir_for` and `render_document`.
 - `tests/` mirrors package behavior.
 
@@ -26,11 +27,10 @@ Do not commit generated media or model artifacts from `data/`, `runs/`,
 ## Build, Test, and Development Commands
 
 - `uv sync` installs dependencies (`parakeet-mlx` is included automatically on macOS).
-- `uv sync --extra sam` adds SAM 2 support for lecturer removal and board cropping on macOS/CPU.
-- `uv sync --extra cuda` adds PyTorch/Transformers support for Parakeet and SAM 2 on NVIDIA GPUs.
+- `uv sync --extra cuda` adds PyTorch/Transformers support for Parakeet on NVIDIA GPUs.
 - `uv run frankenDoodle --help` (alias `uv run frankenDoodle-skill --help`) shows the
-  staged CLI commands (`prepare`, `extract-slides`, `clean-slides`, `apply-dedup`,
-  `build-sections`, `digest-input`, `render`).
+  staged CLI commands (`prepare`, `extract-slides`, `apply-dedup`, `build-sections`,
+  `digest-input`, `render`).
 - `uv run pytest -q` runs the complete test suite.
 - `uv run python -m compileall -q frankendoodle scripts tests` provides a quick syntax check.
 

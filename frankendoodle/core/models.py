@@ -65,9 +65,11 @@ class Slide:
     occurrences: list[tuple[float, float]] = field(default_factory=list)
     captured_at: float | None = None
     phash: str = ""  # hex
-    # рамка, по которой сохранённый кадр обрезан от полей (в пикселях полного
-    # кадра); нужна чистке, чтобы соседние кадры резать так же, а не сплющивать
-    crop: tuple[int, int, int, int] | None = None
+    # capture mode of the pane the frame came from: "slides", "board" or "screencast"
+    pane: str = ""
+    # the frame is material for the note writer, not a picture for the PDF:
+    # board snapshots and slides the dedup reviewer marked as poorly captured
+    is_reference_only: bool = False
 
     @property
     def start(self) -> float:
@@ -101,7 +103,8 @@ class Slide:
             occurrences=[tuple(o) for o in d.get("occurrences", [])],
             captured_at=d.get("captured_at"),
             phash=d.get("phash", ""),
-            crop=tuple(d["crop"]) if d.get("crop") else None,
+            pane=str(d.get("pane") or ""),
+            is_reference_only=bool(d.get("is_reference_only", False)),
         )
 
 
@@ -150,12 +153,21 @@ class LectureDoc:
     # Renderers intentionally do not create a separate formula index anymore.
     key_formulas: list[str] = field(default_factory=list)
     slides: list[Slide] = field(default_factory=list)
+    # folder with the SVG figures the note writers drew, referenced by `[[FIGURE:name|...]]`
+    figures_dir: str = ""
 
     def slide_by_index(self, i: int) -> Slide | None:
         for s in self.slides:
             if s.index == i:
                 return s
         return None
+
+    def figure_path(self, name: str) -> Path | None:
+        """Path of the SVG behind `[[FIGURE:name|...]]`, or None when there is no such file."""
+        if not self.figures_dir:
+            return None
+        path = Path(self.figures_dir) / f"{name}.svg"
+        return path if path.is_file() else None
 
     def to_dict(self) -> dict:
         return {
@@ -168,6 +180,7 @@ class LectureDoc:
             "glossary": [list(g) for g in self.glossary],
             "key_formulas": self.key_formulas,
             "slides": [s.to_dict() for s in self.slides],
+            "figures_dir": self.figures_dir,
         }
 
     @classmethod
@@ -182,4 +195,5 @@ class LectureDoc:
             glossary=[tuple(g) for g in d.get("glossary", [])],
             key_formulas=d.get("key_formulas", []),
             slides=[Slide.from_dict(s) for s in d.get("slides", [])],
+            figures_dir=d.get("figures_dir", ""),
         )

@@ -9,6 +9,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from frankendoodle import skill_cli
+from frankendoodle.core.config import Settings
 from frankendoodle.core.models import MediaInfo, Segment, Slide, Transcript
 
 
@@ -25,10 +26,20 @@ def _make_slide_image(path: Path, label: str, fill: str = "white") -> Path:
 
 def _sample_transcript() -> Transcript:
     segments = [
-        Segment(start=0.0, end=15.0, text="Проверка микрофона и организационные вопросы без экзамена."),
-        Segment(start=15.0, end=55.0, text="Рассмотрим определение сходимости числового ряда и частичные суммы."),
+        Segment(
+            start=0.0, end=15.0, text="Проверка микрофона и организационные вопросы без экзамена."
+        ),
+        Segment(
+            start=15.0,
+            end=55.0,
+            text="Рассмотрим определение сходимости числового ряда и частичные суммы.",
+        ),
         Segment(start=55.0, end=70.0, text="Небольшой технический перерыв пять секунд."),
-        Segment(start=70.0, end=120.0, text="Перейдём к методу наименьших квадратов и нормальному уравнению."),
+        Segment(
+            start=70.0,
+            end=120.0,
+            text="Перейдём к методу наименьших квадратов и нормальному уравнению.",
+        ),
     ]
     return Transcript(segments=segments, language="ru")
 
@@ -241,7 +252,7 @@ def test_apply_dedup_builds_plan_input_and_semantic_sections(tmp_path, capsys):
     assert "[SLIDE 1 @" in plan_input_text
     assert "[SLIDE 2 @" in plan_input_text
 
-    # Semantic plan skips the break, marks logistics as admin, and tests slide deduplication.
+    # Semantic plan drops the break and the logistics, and tests slide deduplication.
     plan_path = Path(dedup_payload["plan_output"])
     plan_path.write_text(
         json.dumps(
@@ -300,14 +311,13 @@ def test_apply_dedup_builds_plan_input_and_semantic_sections(tmp_path, capsys):
     assert rc_sec == 0
     manifest = json.loads(capsys.readouterr().out)
     assert manifest["planning_mode"] == "semantic"
-    assert manifest["section_count"] == 3  # skipped break excluded
-    assert manifest["sections"][0]["kind"] == "admin"
-    # Slide 1 is already owned by section 2, so section 3 only keeps slide 2.
-    assert manifest["sections"][1]["slide_indices"] == [1]
-    assert manifest["sections"][2]["slide_indices"] == [2]
+    assert manifest["section_count"] == 2  # break and logistics excluded
+    # Slide 1 is already owned by the first section, so the second only keeps slide 2.
+    assert manifest["sections"][0]["slide_indices"] == [1]
+    assert manifest["sections"][1]["slide_indices"] == [2]
+    assert manifest["sections"][1]["figure_prefix"] == "sec002_"
+    assert Path(manifest["sections"][1]["figures_dir"]).is_dir()
 
-    ctx_admin = Path(manifest["sections"][0]["context_path"]).read_text("utf-8")
-    assert "kind=admin" in ctx_admin
     ctx_content = Path(manifest["sections"][1]["context_path"]).read_text("utf-8")
     assert "[CURRENT SECTION - WRITE ONLY THIS]" in ctx_content
     assert "S_N — частичная сумма" in ctx_content
@@ -384,62 +394,189 @@ def test_digest_input_preserves_full_text_and_renders(tmp_path, capsys):
     assert all(Path(path).is_file() for path in render_payload["copied_to_out"])
 
 
-def test_clean_slides_crops_board_tracks_occluded_and_rebuilds_sheets(
-    monkeypatch, tmp_path, capsys
-):
-    _, work_dir = _seed_prepared_work_dir(tmp_path)
+def _seed_two_raw_slides(work_dir: Path) -> tuple[Path, Path]:
     agent_dir = work_dir / "agent"
-    img1 = _make_slide_image(work_dir / "raw" / "s1.png", "Board 1")
-    img2 = _make_slide_image(work_dir / "raw" / "s2.png", "Board 2")
-
+    img1 = _make_slide_image(work_dir / "raw" / "s1.png", "Slide 1")
+    img2 = _make_slide_image(work_dir / "raw" / "s2.png", "Slide 2")
     raw_slides = [
-        Slide(index=1, image=str(img1), occurrences=[(0.0, 50.0)], phash="a"),
-        Slide(index=2, image=str(img2), occurrences=[(50.0, 100.0)], phash="b"),
+        Slide(index=1, image=str(img1), occurrences=[(0.0, 50.0)], phash="a", pane="slides"),
+        Slide(index=2, image=str(img2), occurrences=[(50.0, 100.0)], phash="b", pane="slides"),
     ]
     (agent_dir / "raw_slides.json").write_text(
         json.dumps([slide.to_dict() for slide in raw_slides]), "utf-8"
     )
-    regions_path = agent_dir / "regions.json"
-    regions_path.write_text(
+    sheets = [{"sheet_index": 1, "pane": "slides", "slide_indices": [1, 2], "count": 2}]
+    (agent_dir / "dedup_sheets.json").write_text(json.dumps(sheets), "utf-8")
+    return img1, img2
+
+
+def _apply_decisions(work_dir: Path, sheet_decision: dict, capsys) -> list[dict]:
+    decisions_path = work_dir / "agent" / "dedup_decisions.json"
+    decisions_path.write_text(json.dumps({"sheets": [sheet_decision]}), "utf-8")
+    assert skill_cli.main(["apply-dedup", str(work_dir), "--decisions", str(decisions_path)]) == 0
+    capsys.readouterr()
+    return json.loads((work_dir / "agent" / "slides.json").read_text("utf-8"))
+
+
+def test_poor_duplicate_never_replaces_a_clean_frame(tmp_path, capsys):
+    _, work_dir = _seed_prepared_work_dir(tmp_path)
+    img1, _ = _seed_two_raw_slides(work_dir)
+
+    merged = _apply_decisions(
+        work_dir,
+        {"sheet_index": 1, "groups": [{"same": [1, 2], "keep": 2}], "poor": [2]},
+        capsys,
+    )
+
+    assert len(merged) == 1
+    assert merged[0]["image"] == str(img1)
+    assert merged[0]["is_reference_only"] is False
+
+
+def test_poor_slide_without_clean_duplicate_becomes_reference_only(tmp_path, capsys):
+    _, work_dir = _seed_prepared_work_dir(tmp_path)
+    _seed_two_raw_slides(work_dir)
+
+    merged = _apply_decisions(work_dir, {"sheet_index": 1, "poor": [2]}, capsys)
+
+    assert [slide["is_reference_only"] for slide in merged] == [False, True]
+
+
+def test_parse_pane_arg_parses_mode_and_region():
+    mode, region = skill_cli.parse_pane_arg("slides:480,0,1000,1000")
+    assert mode == "slides"
+    assert region == pytest.approx((0.48, 0.0, 1.0, 1.0))
+    with pytest.raises(ValueError, match="mode:x1,y1,x2,y2"):
+        skill_cli.parse_pane_arg("slides")
+    with pytest.raises(ValueError, match="must be one of"):
+        skill_cli.parse_pane_arg("talking:0,0,500,1000")
+
+
+def test_multi_pane_extract_keeps_panes_apart_and_merges_chronologically(
+    monkeypatch, tmp_path, capsys
+):
+    _, work_dir = _seed_prepared_work_dir(tmp_path)
+    agent_dir = work_dir / "agent"
+    slide_img1 = _make_slide_image(work_dir / "raw" / "slide_1.png", "Deck 1")
+    slide_img2 = _make_slide_image(work_dir / "raw" / "slide_2.png", "Deck 2")
+    board_img1 = _make_slide_image(work_dir / "raw" / "board_1.png", "Board 1")
+    board_img2 = _make_slide_image(work_dir / "raw" / "board_2.png", "Board 2")
+
+    def fake_extract(_video, _info, _cfg, _out_dir, *, mode="slides", region=None, **_kwargs):
+        if mode == "slides":
+            return [
+                Slide(index=1, image=str(slide_img1), occurrences=[(0.0, 40.0)], phash="s1"),
+                Slide(index=2, image=str(slide_img2), occurrences=[(80.0, 120.0)], phash="s2"),
+            ]
+        return [
+            Slide(index=1, image=str(board_img1), occurrences=[(10.0, 20.0)], phash="b1"),
+            Slide(index=2, image=str(board_img2), occurrences=[(45.0, 75.0)], phash="b2"),
+        ]
+
+    monkeypatch.setattr(skill_cli.slides_mod, "extract_slides", fake_extract)
+
+    rc = skill_cli.main(
+        [
+            "extract-slides",
+            str(work_dir),
+            "--pane",
+            "slides:480,0,1000,1000",
+            "--pane",
+            "board:0,0,475,1000",
+        ]
+    )
+    assert rc == 0
+    ext = json.loads(capsys.readouterr().out)
+    assert [pane["mode"] for pane in ext["panes"]] == ["slides", "board"]
+    assert ext["raw_slides"] == 4
+    assert ext["pane_counts"] == {"slides": 2, "board": 2}
+    # Separate contact sheets per pane so slides and boards never mix!
+    assert len(ext["sheets"]) == 2
+    assert ext["sheets"][0]["pane"] == "slides"
+    assert ext["sheets"][0]["slide_indices"] == [1, 2]
+    assert ext["sheets"][1]["pane"] == "board"
+    assert ext["sheets"][1]["slide_indices"] == [3, 4]
+
+    # Discard blank board 1 (local index 1 on sheet 2), keep slides 1, 2 and board 2.
+    decisions_path = agent_dir / "dedup_decisions.json"
+    decisions_path.write_text(
         json.dumps(
             {
-                "default": {"board": [100, 100, 900, 900], "person": None},
-                "slides": {"2": {"person": [300, 200, 600, 900]}},
+                "sheets": [
+                    {
+                        "sheet_index": 1,
+                        "discard": [],
+                        "groups": [{"same": [1], "keep": 1}, {"same": [2], "keep": 2}],
+                    },
+                    {
+                        "sheet_index": 2,
+                        "discard": [1],
+                        "groups": [{"same": [2], "keep": 2}],
+                    },
+                ]
             }
         ),
         "utf-8",
     )
+    assert skill_cli.main(["apply-dedup", str(work_dir), "--decisions", str(decisions_path)]) == 0
+    dedup_out = json.loads(capsys.readouterr().out)
+    assert dedup_out["final_slides"] == 3
+    assert dedup_out["pane_counts"] == {"slides": 2, "board": 1}
 
-    # Simulate SAM unavailable on slide 2 so it gets recorded as occluded, while board crop runs.
-    monkeypatch.setattr(skill_cli.cleanup_mod.sam2_mask, "available", lambda: False)
-    monkeypatch.setattr(skill_cli.cleanup_mod, "crop_to_sam_box", lambda *_a, **_k: False)
+    # Final slides must be chronologically sorted: slide(0s) -> board(45s) -> slide(80s).
+    final_slides = json.loads((agent_dir / "slides.json").read_text("utf-8"))
+    assert [item["pane"] for item in final_slides] == ["slides", "board", "slides"]
+    assert [item["is_reference_only"] for item in final_slides] == [False, True, False]
+    plan_text = Path(dedup_out["plan_input"]).read_text("utf-8")
+    assert "[SLIDE 1 (slides) @" in plan_text
+    assert "[SLIDE 2 (board) @" in plan_text
+    assert "[SLIDE 3 (slides) @" in plan_text
 
-    rc = skill_cli.main(["clean-slides", str(work_dir), "--regions", str(regions_path)])
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["slides"] == 2
-    assert payload["occluded"] == [2]
-    assert len(payload["sheets"]) == 1
-    assert Path(payload["sheets"][0]["image"]).is_file()
 
-    # Original raw PNG must remain untouched while cleaned copy is cropped.
-    with Image.open(img1) as orig:
-        assert orig.size == (1400, 788)
-    cleaned_raw = json.loads((agent_dir / "raw_slides.json").read_text("utf-8"))
-    with Image.open(cleaned_raw[0]["image"]) as cleaned:
-        assert cleaned.width == 1120
+def test_extract_rejects_two_panes_of_the_same_mode(tmp_path):
+    _, work_dir = _seed_prepared_work_dir(tmp_path)
+    panes = [("board", (0.0, 0.0, 0.5, 1.0)), ("board", (0.5, 0.0, 1.0, 1.0))]
 
-    # When apply-dedup merges slides 1 and 2, occluded slide 2 must NOT be picked over open slide 1.
-    decisions_path = agent_dir / "dedup_decisions.json"
-    decisions_path.write_text(
-        json.dumps({"sheets": [{"sheet_index": 1, "discard": [], "groups": [{"same": [1, 2], "keep": 2}]}]}),
+    with pytest.raises(ValueError, match="its own mode"):
+        skill_cli.extract_candidate_slides(work_dir, Settings(), panes=panes)
+
+
+def test_extract_rejects_region_together_with_panes(tmp_path):
+    _, work_dir = _seed_prepared_work_dir(tmp_path)
+    argv = [
+        "extract-slides",
+        str(work_dir),
+        "--region",
+        "500,0,1000,1000",
+        "--pane",
+        "slides:500,0,1000,1000",
+    ]
+
+    with pytest.raises(SystemExit):
+        skill_cli.main(argv)
+
+
+def test_digest_input_reports_lint_issues_in_json_and_text(tmp_path, capsys):
+    _, work_dir = _seed_prepared_work_dir(tmp_path, has_video=False)
+    (work_dir / "agent" / "raw_slides.json").write_text("[]", "utf-8")
+    assert skill_cli.main(["apply-dedup", str(work_dir)]) == 0
+    capsys.readouterr()
+    assert skill_cli.main(["build-sections", str(work_dir)]) == 0
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["section_count"] == 1
+    Path(manifest["sections"][0]["output_path"]).write_text(
+        "TITLE: Корреляции\n\nСломанная формула $r_xy без закрытия.\n",
         "utf-8",
     )
-    assert skill_cli.main(["apply-dedup", str(work_dir), "--decisions", str(decisions_path)]) == 0
-    capsys.readouterr()
-    merged_slides = json.loads((agent_dir / "slides.json").read_text("utf-8"))
-    assert len(merged_slides) == 1
-    assert merged_slides[0]["image"] == cleaned_raw[0]["image"]
+
+    assert skill_cli.main(["digest-input", str(work_dir)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["lint_issue_count"] == 1
+    assert payload["lint_issues"][0]["code"] == "unbalanced_math"
+
+    digest_text = Path(payload["digest_input"]).read_text("utf-8")
+    assert "AUTOMATED LINT REPORT: 1 issue(s) to fix" in digest_text
+    assert "unbalanced_math" in digest_text
 
 
 def test_skill_files_exist_for_antigravity_and_claude_code():

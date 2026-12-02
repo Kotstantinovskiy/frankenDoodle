@@ -126,6 +126,56 @@ def test_images_are_staged_under_ascii_names(doc, tmp_path: Path):
     assert (tmp_path / "img" / "slide_001.png").exists()
 
 
+AUDIENCE_QUESTION = (
+    "> **Вопрос из зала.** Можно ли добавить байесовский подход?\n"
+    ">\n"
+    "> **Ответ.** Для метода кросс-энтропии это не имеет смысла."
+)
+
+
+def test_latex_sets_an_audience_question_apart_with_a_bar(doc, cfg):
+    doc.sections[0].body_md = f"Текст.\n\n{AUDIENCE_QUESTION}\n\nДальше."
+
+    tex = latex_out.LatexRenderer(doc, cfg).build_tex()
+
+    aside = tex[tex.index("\\begin{aside}") : tex.index("\\end{aside}")]
+    assert "Можно ли добавить байесовский подход" in aside
+    assert "Для метода кросс-энтропии" in aside
+
+
+def test_reportlab_pdf_is_built_with_an_aside(doc, cfg, tmp_path: Path):
+    doc.sections[0].body_md = f"Текст.\n\n{AUDIENCE_QUESTION}"
+    out = tmp_path / "aside.pdf"
+
+    render_pdf(doc, cfg, out, tmp_path / "math")
+
+    assert out.read_bytes().startswith(b"%PDF")
+
+
+@pytest.mark.skipif(not latex_out.available(), reason="нет tectonic/xelatex")
+def test_latex_pdf_is_built_with_an_aside(doc, cfg, tmp_path: Path):
+    doc.sections[0].body_md = f"Текст.\n\n{AUDIENCE_QUESTION}"
+
+    pdf, _ = latex_out.render_pdf(doc, cfg, tmp_path / "aside.pdf", tmp_path / "tex")
+
+    assert pdf.read_bytes().startswith(b"%PDF")
+
+
+def test_restaging_replaces_a_copy_left_from_an_earlier_run(doc, tmp_path: Path):
+    """After a rerun slide 1 can be another frame; an older run's copy must not survive."""
+    import os
+
+    staged = tmp_path / "img" / "slide_001.png"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"frame from the previous run")
+    source_mtime = Path(doc.slides[0].image).stat().st_mtime
+    os.utime(staged, (source_mtime + 3600, source_mtime + 3600))
+
+    latex_out.stage_images(doc, tmp_path)
+
+    assert staged.read_bytes() == Path(doc.slides[0].image).read_bytes()
+
+
 @pytest.mark.skipif(not latex_out.available(), reason="нет tectonic/xelatex")
 def test_latex_pdf_is_built(doc, cfg, tmp_path: Path):
     out = tmp_path / "latex.pdf"

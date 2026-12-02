@@ -24,12 +24,13 @@ semantic planning, and note writing.
      contact sheets and writes `dedup_decisions.json`.
    - **Semantic chapter planning:** 1 fast text-only subagent (`flash` / `haiku`) reads
      `plan_input.txt` (full transcript with inline `[SLIDE N @ MM:SS]` markers, zero
-     images) and writes `plan.json` with logical chapters, shared notation, and optional
-     `skip`/`admin` flags for breaks or logistics.
+     images) and writes `plan.json` with logical chapters, shared notation, and `skip`
+     flags for breaks, course logistics, and other non-lecture parts.
    - **Section writing:** parallel subagents (1 section per subagent, or batches of 2 if
      more than 12 sections). Each subagent reads ONLY its own `section_NNN_context.md`
      (global chapter map + shared notation), `section_NNN_transcript.txt`, and its
-     `slides_view/slide_NNN.jpg` images, writes `section_NNN.md`, and replies in 1 line.
+     `slides_view/slide_NNN.jpg` images, writes `section_NNN.md` (plus SVG redraws of
+     useful board drawings), and replies in 1 line.
    - **Full-text review & digest:** read `digest_input.txt` (full parsed Markdown, zero
      images) to polish any residual seam overlap or notation drift across sections and
      write `digest.md`.
@@ -59,41 +60,46 @@ Read `preview_grid` (a single 6-frame preview image) and classify the lecture:
 - `screencast` — code editor, terminal, notebook, or desktop demo
 - `talking` — speaker only, no visual teaching material
 
-If the frame is clearly **split** (e.g. webcam next to slides/code, and the webcam side
-has NO board or handwritten formulas), also read `layout_frame` and pass
-`--region "x1,y1,x2,y2"` (in `0..1000`). If BOTH halves contain teaching material (e.g.
-whiteboard on the left and slides on the right), do NOT pass `--region`.
+If the frame is clearly **split**, also read `layout_frame` to determine exact coordinates
+in `0..1000`:
+- **One teaching pane** (e.g. speaker webcam next to slides/code with NO board on the
+  webcam side): pass `--mode slides --region "x1,y1,x2,y2"`.
+- **Two teaching panes** (e.g. whiteboard with handwritten formulas on the left AND
+  presentation slides on the right): extract BOTH panes independently with repeatable
+  `--pane <mode>:<x1>,<y1>,<x2>,<y2>` (one pane per mode, and no `--region`). This produces
+  sharp, full-width presentation slides AND separate whiteboard snapshots (and builds
+  separate dedup contact sheets per pane).
+
+Board snapshots are **reference material**, not PDF pictures: section writers read them,
+copy formulas into the text, and redraw useful drawings as SVG figures (Step 6). Slides
+and screencasts go into the PDF as pictures unless the dedup reviewer marks a frame as
+poorly captured.
 
 ### Step 3: Extract slides and build 3×3 contact sheets (local, 0 tokens)
+
+Single pane:
 
 ```bash
 uv run frankenDoodle-skill extract-slides "<work_dir>" --mode slides
 ```
 
-If `raw_slides == 0`, skip visual dedup and go straight to Step 4 without `--decisions`.
-
-#### Optional Step 3b (whiteboard lectures): Remove lecturer & crop board with SAM 2
-
-For `board` recordings where the lecturer stands in front of the board or the frame has
-walls/desks around the board, have a lightweight vision subagent inspect the frames (or
-contact sheets) and write `<work_dir>/agent/regions.json` with rough `[x1, y1, x2, y2]`
-boxes for `board` and `person` (see [references/formats.md](./references/formats.md)),
-then run:
+Multi-pane composite recording (e.g. whiteboard left + slides right):
 
 ```bash
-uv run frankenDoodle-skill clean-slides "<work_dir>" --regions "<work_dir>/agent/regions.json"
+uv run frankenDoodle-skill extract-slides "<work_dir>" \
+  --pane slides:478,0,1000,1000 \
+  --pane board:0,0,475,1000
 ```
 
-SAM 2 replaces the lecturer silhouette with real board pixels via masked temporal median,
-crops tightly to the board, records any unresolved `occluded` frames (so dedup never picks
-them over clean frames), and rebuilds the 3×3 contact sheets. You can also pass
-`--target final` after Step 4 to clean only the kept unique slides.
+If `raw_slides == 0`, skip visual dedup and go straight to Step 4 (`apply-dedup` without `--decisions`).
 
 ### Step 4: Visual slide deduplication (lightweight subagent)
 
 Launch **one fast subagent** (`flash` / `haiku`) with:
-- The contact sheets from Step 3 (`sheet_index`, `image`, `count`).
-- The deduplication rules and JSON schema from [references/formats.md](./references/formats.md).
+- The contact sheets from Step 3 (`sheet_index`, `pane`, `image`, `count`).
+- The deduplication rules and JSON schema from [references/formats.md](./references/formats.md),
+  including the `poor` list for slide/screencast frames that are blurry, cut off, or covered
+  by the lecturer (those become reference material instead of PDF pictures).
 - Instruction to write `<work_dir>/agent/dedup_decisions.json` and reply with 1 line.
 
 Then apply decisions and generate `plan_input.txt` (local):
@@ -105,9 +111,9 @@ uv run frankenDoodle-skill apply-dedup "<work_dir>" \
 
 *(For audio-only or `talking` lectures, omit `--decisions`.)*
 
-### Step 5: Semantic chapter planning (1 fast text-only subagent, 0 images)
+### Step 5: Semantic chapter planning
 
-Launch **one fast subagent** (`flash` / `haiku`) to read `<work_dir>/agent/plan_input.txt`
+Launch **one fast text-only subagent** (`flash` / `haiku`) to read `<work_dir>/agent/plan_input.txt`
 and write `<work_dir>/agent/plan.json` following Section 2 of
 [references/formats.md](./references/formats.md):
 - Split strictly on real topic transitions (typically 5–10 chapters for a 60–120 min
@@ -115,9 +121,10 @@ and write `<work_dir>/agent/plan.json` following Section 2 of
 - Assign every unique slide ID to **at most one** chapter where it is substantively used.
 - Extract a shared `notation` list so all parallel section writers use identical LaTeX
   symbols.
-- Mark pure breaks, mic checks, or off-topic chatter with `"skip": true`, and short course
-  logistics/grading intros with `"kind": "admin"` (or `"skip": true` if the user wants
-  pure theory).
+- Mark everything that is not lecture content with `"skip": true`: breaks, mic checks,
+  course organization (grading, homework, deadlines, schedule), seminar announcements, and
+  off-topic chatter. Organizational material never goes into the notes (a section marked
+  `"kind": "admin"` is dropped as well).
 
 Then slice the lecture and build per-section context files (local):
 
@@ -134,9 +141,15 @@ subagent; if more than 12 sections, group 2 adjacent sections per subagent).
 Give each subagent:
 - Target language (`ru` or `en`) and detail level (`brief`, `standard`, or `detailed`).
 - Its exact `context_path` (global chapter map + boundary rules + shared notation),
-  `transcript_path`, `{index, view_image}` slides, and `output_path`.
-- Section formatting rules, allowed LaTeX subset, and `[[SLIDE:ID|caption]]` marker rules
-  from [references/formats.md](./references/formats.md).
+  `transcript_path`, `{index, pane, reference_only, view_image, full_image}` slides,
+  `output_path`, `figures_dir`, and `figure_prefix`.
+- Section formatting rules (no organizational remarks; on-topic audience questions as a
+  `> **Вопрос из зала.** … > **Ответ.** …` aside), allowed LaTeX subset,
+  `[[SLIDE:ID|caption]]` marker rules, and the board/figure rules (`[[FIGURE:name|caption]]`, SVG subset) from
+  [references/formats.md](./references/formats.md). In short: place every regular slide;
+  for `reference_only` frames copy formulas into the text, redraw useful diagrams, graphs,
+  and schemes as SVG files `<figures_dir>/<figure_prefix>figN.svg`, and place a reference
+  frame itself with `[[SLIDE:ID|caption]]` only when its drawing is too complex to redraw.
 - Instruction to read its files, write Markdown directly to `output_path`, and reply ONLY
   with: `Section N done: <TITLE>`.
 
@@ -150,11 +163,18 @@ uv run frankenDoodle-skill digest-input "<work_dir>"
 
 If any sections are missing or empty, re-run only those sections and repeat.
 
-Otherwise, read `<work_dir>/agent/digest_input.txt` (full text of all sections, zero
-images) — either directly in the coordinator or via one editor subagent — and:
-1. Check section seams for residual repetition, inconsistent notation, or disallowed LaTeX
-   commands. If any section needs cleanup, edit its `agent/sections/output/section_NNN.md`
-   file directly.
+`digest-input` automatically runs a static linter across all raw section files (checking
+`TITLE:` headers, unclosed code fences or `$$` blocks, unbalanced `$` math, disallowed
+LaTeX commands, heading levels, missing/unknown/duplicate `[[SLIDE:ID]]` markers, and
+`[[FIGURE:name]]` markers whose SVG is missing or broken) and
+prepends `=== AUTOMATED LINT REPORT ===` to `digest_input.txt` (and returns `lint_issues`
+in JSON).
+
+Read `<work_dir>/agent/digest_input.txt` (full text of all sections, zero images) — either
+directly in the coordinator or via one editor subagent — and:
+1. Fix **every** issue listed in `AUTOMATED LINT REPORT`, and check section seams for
+   residual repetition, inconsistent notation, or factual contradictions. Edit affected
+   `agent/sections/output/section_NNN.md` files directly.
 2. Write `<work_dir>/agent/digest.md` (`### TITLE`, `### ABSTRACT`, `### OUTLINE`,
    `### GLOSSARY`) covering the entire lecture per Section 4 of
    [references/formats.md](./references/formats.md).

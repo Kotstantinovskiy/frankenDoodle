@@ -6,6 +6,7 @@ from frankendoodle.render.markdown_ast import (
     ListBlock,
     MathBlock,
     Paragraph,
+    QuoteBlock,
     SlideBlock,
     TableBlock,
     parse_inline,
@@ -203,3 +204,24 @@ def test_two_space_continuation_stays_in_the_list_item():
     assert isinstance(blocks[0], ListBlock)
     assert len(blocks[0].items) == 2
     assert "продолжается" in "".join(r.text for r in blocks[0].items[0].runs)
+
+
+AUDIENCE_QUESTION = (
+    "Текст до вопроса.\n\n"
+    "> **Вопрос из зала.** Зачем дисконтировать награду $r_t$?\n"
+    ">\n"
+    "> **Ответ.** Чтобы сумма $\\sum_t \\gamma^t r_t$ сходилась.\n\n"
+    "Текст после вопроса."
+)
+
+
+def test_quoted_lines_become_one_aside_between_paragraphs():
+    blocks = parse_markdown(AUDIENCE_QUESTION)
+
+    assert [type(block) for block in blocks] == [Paragraph, QuoteBlock, Paragraph]
+
+
+def test_aside_keeps_question_and_answer_as_separate_paragraphs():
+    aside = parse_markdown(AUDIENCE_QUESTION)[1]
+
+    assert [type(block) for block in aside.blocks] == [Paragraph, Paragraph]

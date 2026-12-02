@@ -17,14 +17,17 @@ from ..core import languages
 from ..core.config import Settings
 from ..core.models import LectureDoc
 from ..core.utils import fmt_ts, which
+from .figures import figure_to_pdf
 from .slide_placement import normalize_slide_markers
 from .markdown_ast import (
     Block,
     CodeBlock,
+    FigureBlock,
     Heading,
     ListBlock,
     MathBlock,
     Paragraph as MdParagraph,
+    QuoteBlock,
     Rule,
     Run,
     SlideBlock,
@@ -102,6 +105,12 @@ PREAMBLE = r"""\documentclass[11pt,a4paper]{article}
 \usepackage{xcolor}
 \definecolor{accent}{HTML}{1F4E79}
 \definecolor{muted}{HTML}{666666}
+\usepackage{framed}
+%% отступление (вопрос из зала): вертикальная черта слева, как во врезках в книгах
+\newenvironment{aside}{%%
+  \def\FrameCommand{{\color{accent}\vrule width 1.2pt}\hspace{10pt}}%%
+  \MakeFramed{\advance\hsize-\width\FrameRestore}\small}%%
+  {\endMakeFramed}
 \usepackage{fancyhdr}
 %% nobottomtitles* не даёт заголовку раздела встать в самом низу страницы,
 %% оставив весь текст на следующей
@@ -142,13 +151,21 @@ def language_block(language: languages.Language) -> str:
 
 
 class LatexRenderer:
-    def __init__(self, doc: LectureDoc, cfg: Settings, images: dict[int, str] | None = None):
+    def __init__(
+        self,
+        doc: LectureDoc,
+        cfg: Settings,
+        images: dict[int, str] | None = None,
+        figures: dict[str, str] | None = None,
+    ):
         self.doc = doc
         self.cfg = cfg
         self.language = languages.get(cfg.doc_language)
         # пути к картинкам для \includegraphics: подставляются ASCII-имена,
         # потому что рабочая папка легко содержит пробелы и кириллицу
         self.images = images or {}
+        # рисунки агента: имя из [[FIGURE:name|...]] -> векторный PDF рядом с .tex
+        self.figures = figures or {}
 
     def t(self, key: str) -> str:
         return languages.label(self.cfg.doc_language, key)
@@ -167,8 +184,7 @@ class LatexRenderer:
         parts = [preamble, "\\begin{document}", self._title_page()]
         if self.doc.abstract:
             parts.append(
-                "\\section*{%s}\n%s"
-                % (self.t("abstract"), self._markdown(self.doc.abstract))
+                "\\section*{%s}\n%s" % (self.t("abstract"), self._markdown(self.doc.abstract))
             )
         parts.append("\\tableofcontents\n\\clearpage")
         if self.doc.outline:
@@ -208,8 +224,7 @@ class LatexRenderer:
             # в заголовке попадаются формулы; в оглавление и закладки PDF
             # уходит вариант без разметки
             out.append(
-                f"\\section[{{{self._plain(section.title)}}}]"
-                f"{{{self._inline(section.title)}}}"
+                f"\\section[{{{self._plain(section.title)}}}]{{{self._inline(section.title)}}}"
             )
             if self.cfg.include_timecodes:
                 out.append(
@@ -228,11 +243,20 @@ class LatexRenderer:
             out.append(self._markdown(body))
         return "\n\n".join(out)
 
-    def _figure(self, index: int, caption: str) -> str:
+    def _slide(self, index: int, caption: str) -> str:
         slide = self.doc.slide_by_index(index)
         if not slide or not Path(slide.image).exists():
             return ""
         path = self.images.get(index, Path(slide.image).as_posix())
+        return self._centered_image(path, caption)
+
+    def _drawing(self, name: str, caption: str) -> str:
+        path = self.figures.get(name)
+        if not path:
+            return ""
+        return self._centered_image(path, caption)
+
+    def _centered_image(self, path: str, caption: str) -> str:
         return (
             "\\Needspace{0.34\\textheight}\n"
             "\\begin{center}\n"
@@ -256,7 +280,9 @@ class LatexRenderer:
 
     # ---- markdown -> latex ----
     def _markdown(self, text: str) -> str:
-        blocks = parse_markdown(text)
+        return self._blocks(parse_markdown(text))
+
+    def _blocks(self, blocks: list[Block]) -> str:
         chunks: list[str] = []
         for i, block in enumerate(blocks):
             rendered = self._block(block)
@@ -291,7 +317,11 @@ class LatexRenderer:
         if isinstance(block, MathBlock):
             return self._display_math(block.latex)
         if isinstance(block, SlideBlock):
-            return self._figure(block.index, block.caption)
+            return self._slide(block.index, block.caption)
+        if isinstance(block, FigureBlock):
+            return self._drawing(block.name, block.caption)
+        if isinstance(block, QuoteBlock):
+            return f"\\begin{{aside}}\n{self._blocks(block.blocks)}\n\\end{{aside}}"
         if isinstance(block, TableBlock):
             return self._table(block)
         if isinstance(block, Rule):
@@ -423,19 +453,41 @@ def stage_images(doc: LectureDoc, work_dir: Path) -> dict[int, str]:
         if not source.exists():
             continue
         target = image_dir / f"slide_{slide.index:03d}{source.suffix.lower()}"
-        if not target.exists() or target.stat().st_mtime < source.stat().st_mtime:
-            shutil.copyfile(source, target)
+        # always copy: after a rerun the same slide number can point to another frame
+        shutil.copyfile(source, target)
         mapping[slide.index] = f"img/{target.name}"
     return mapping
 
 
-def render_pdf(doc: LectureDoc, cfg: Settings, out_path: Path, work_dir: Path) -> tuple[Path, Path]:
-    """Возвращает (pdf, tex)."""
+def stage_figures(doc: LectureDoc, work_dir: Path) -> dict[str, str]:
+    """Converts the agent's SVG figures to vector PDFs next to the .tex.
+
+    Returns `{figure name: relative path}`; broken SVGs are skipped with a warning.
+    """
+    if not doc.figures_dir:
+        return {}
+    mapping: dict[str, str] = {}
+    for svg_path in sorted(Path(doc.figures_dir).glob("*.svg")):
+        target = work_dir / "img" / f"fig_{svg_path.stem}.pdf"
+        if figure_to_pdf(svg_path, target):
+            mapping[svg_path.stem] = f"img/{target.name}"
+    return mapping
+
+
+def build_tex_file(doc: LectureDoc, cfg: Settings, work_dir: Path) -> Path:
+    """Stages slides and figures next to `document.tex` and writes it; returns the .tex path."""
     work_dir.mkdir(parents=True, exist_ok=True)
     images = stage_images(doc, work_dir)
+    figures = stage_figures(doc, work_dir)
     # имя .tex держим ASCII: заголовок лекции в имени файла компилятору ни к чему
     tex_path = work_dir / "document.tex"
-    tex_path.write_text(LatexRenderer(doc, cfg, images).build_tex(), "utf-8")
+    tex_path.write_text(LatexRenderer(doc, cfg, images, figures).build_tex(), "utf-8")
+    return tex_path
+
+
+def render_pdf(doc: LectureDoc, cfg: Settings, out_path: Path, work_dir: Path) -> tuple[Path, Path]:
+    """Возвращает (pdf, tex)."""
+    tex_path = build_tex_file(doc, cfg, work_dir)
     pdf = compile_pdf(tex_path, work_dir)
     shutil.copyfile(pdf, out_path)
     return out_path, tex_path

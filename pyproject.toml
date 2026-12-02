@@ -10,12 +10,11 @@ dependencies = [
     "reportlab>=4.2",
     "huggingface-hub>=0.30",
     "parakeet-mlx>=0.5 ; sys_platform == 'darwin'",
+    "svglib>=2.5.0",
 ]
 
 [project.optional-dependencies]
-# SAM 2 for lecturer removal and tight board cropping on Apple Silicon or CPU
-sam = ["transformers>=4.51", "torch>=2.7"]
-# NVIDIA GPU support for Parakeet ASR and SAM 2 via Transformers (Linux/Windows)
+# NVIDIA GPU support for Parakeet ASR via Transformers (Linux/Windows)
 cuda = [
     "transformers>=4.51",
     "accelerate>=1.0",
@@ -46,6 +45,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["frankendoodle"]
+
+[tool.ruff]
+line-length = 100
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
