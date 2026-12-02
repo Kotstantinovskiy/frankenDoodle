@@ -8,11 +8,11 @@ description: >-
   summarize, or make PDF notes from a lecture recording.
 ---
 
-# Lecture Notes Skill (Claude Code / Antigravity)
+# Lecture Notes Skill
 
 This workflow runs audio extraction, Parakeet speech-to-text, deterministic slide
-extraction, semantic section slicing, and LaTeX/PDF rendering locally via
-`uv run frankenDoodle-skill`, and uses isolated subagents for visual deduplication,
+extraction, semantic section slicing, and LaTeX/PDF rendering locally via the
+`frankenDoodle-skill` command, and uses isolated subagents for visual deduplication,
 semantic planning, and note writing.
 
 ## Context & Token Budget Rules (Read First)
@@ -41,10 +41,21 @@ semantic planning, and note writing.
 
 ## Step-by-Step Workflow
 
+### Step 0: Check the local tools
+
+Run `frankenDoodle-skill --help` and `ffmpeg -version`.
+- If `frankenDoodle-skill` is not found, ask the user whether to install it, then run
+  `uv tool install git+https://github.com/Kotstantinovskiy/frankenDoodle`
+  (on Linux with an NVIDIA GPU:
+  `uv tool install "frankenDoodle[cuda] @ git+https://github.com/Kotstantinovskiy/frankenDoodle"`).
+- If `ffmpeg` is missing, stop and ask the user to install it (`brew install ffmpeg` on
+  macOS, the system package manager on Linux).
+- `tectonic` is optional: without it the PDF is built by the ReportLab fallback.
+
 ### Step 1: Prepare audio, transcript, and layout preview (local, 0 tokens)
 
 ```bash
-uv run frankenDoodle-skill prepare "<path/to/lecture.mp4>" --language ru
+frankenDoodle-skill prepare "<path/to/lecture.mp4>" --language ru
 ```
 
 Optional flags: `--language ""` (auto-detect), `--asr-device cuda:0`, `--asr-batch-size 4`.
@@ -80,13 +91,13 @@ poorly captured.
 Single pane:
 
 ```bash
-uv run frankenDoodle-skill extract-slides "<work_dir>" --mode slides
+frankenDoodle-skill extract-slides "<work_dir>" --mode slides
 ```
 
 Multi-pane composite recording (e.g. whiteboard left + slides right):
 
 ```bash
-uv run frankenDoodle-skill extract-slides "<work_dir>" \
+frankenDoodle-skill extract-slides "<work_dir>" \
   --pane slides:478,0,1000,1000 \
   --pane board:0,0,475,1000
 ```
@@ -105,7 +116,7 @@ Launch **one fast subagent** (`flash` / `haiku`) with:
 Then apply decisions and generate `plan_input.txt` (local):
 
 ```bash
-uv run frankenDoodle-skill apply-dedup "<work_dir>" \
+frankenDoodle-skill apply-dedup "<work_dir>" \
   --decisions "<work_dir>/agent/dedup_decisions.json"
 ```
 
@@ -129,7 +140,7 @@ and write `<work_dir>/agent/plan.json` following Section 2 of
 Then slice the lecture and build per-section context files (local):
 
 ```bash
-uv run frankenDoodle-skill build-sections "<work_dir>" \
+frankenDoodle-skill build-sections "<work_dir>" \
   --plan "<work_dir>/agent/plan.json"
 ```
 
@@ -158,7 +169,7 @@ Give each subagent:
 Run:
 
 ```bash
-uv run frankenDoodle-skill digest-input "<work_dir>"
+frankenDoodle-skill digest-input "<work_dir>"
 ```
 
 If any sections are missing or empty, re-run only those sections and repeat.
@@ -182,7 +193,7 @@ directly in the coordinator or via one editor subagent — and:
 ### Step 8: Render final PDF, Markdown, LaTeX, and transcript (local, 0 tokens)
 
 ```bash
-uv run frankenDoodle-skill render "<work_dir>" \
+frankenDoodle-skill render "<work_dir>" \
   --doc-language ru \
   --detail detailed \
   --out "<output_dir>"

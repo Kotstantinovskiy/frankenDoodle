@@ -1,0 +1,16 @@
+{
+  "name": "frankendoodle",
+  "description": "frankenDoodle: lecture recordings to study notes.",
+  "owner": {
+    "name": "Kotstantinovskiy",
+    "url": "https://github.com/Kotstantinovskiy"
+  },
+  "plugins": [
+    {
+      "name": "lecture-notes",
+      "source": "./",
+      "description": "Turn a lecture video or audio recording into Markdown, LaTeX and PDF study notes.",
+      "category": "productivity"
+    }
+  ]
+}

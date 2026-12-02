@@ -6,7 +6,8 @@
 deterministic slide extraction, contact-sheet deduplication helpers, semantic plan
 slicing, and Markdown/LaTeX/PDF rendering live here, driven by the staged CLI in
 `frankendoodle/skill_cli.py` and the agent skill in `.agents/skills/lecture-notes/`
-(symlinked into `.claude/skills/lecture-notes` for Claude Code).
+(symlinked into `.claude/skills/lecture-notes` for Claude Code). `.claude-plugin/` holds
+the Claude Code plugin and marketplace manifests that publish the same skill.
 
 - `core/` holds shared configuration, dataclasses, language metadata, run-library
   helpers, and utilities.
@@ -31,6 +32,8 @@ Do not commit generated media or model artifacts from `data/`, `runs/`,
 - `uv run frankenDoodle --help` (alias `uv run frankenDoodle-skill --help`) shows the
   staged CLI commands (`prepare`, `extract-slides`, `apply-dedup`, `build-sections`,
   `digest-input`, `render`).
+- The skill calls the global `frankenDoodle-skill` command; `uv tool install --editable .`
+  points it at this working copy.
 - `uv run pytest -q` runs the complete test suite.
 - `uv run python -m compileall -q frankendoodle scripts tests` provides a quick syntax check.
 

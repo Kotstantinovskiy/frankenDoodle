@@ -1,7 +1,18 @@
 [project]
 name = "frankenDoodle"
 version = "0.1.0"
-description = "Lecture video to Markdown, LaTeX, and PDF: local Parakeet ASR + Claude Code / Antigravity skill"
+description = "Lecture recordings to PDF, Markdown and LaTeX study notes: local Parakeet speech recognition plus an agent skill for Claude Code, Gemini CLI and Antigravity"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["lecture", "notes", "transcription", "parakeet", "slides", "latex", "pdf", "agent-skill"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Education",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
@@ -21,6 +32,11 @@ cuda = [
     "librosa>=0.10",
     "torch>=2.7",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Kotstantinovskiy/frankenDoodle"
+Repository = "https://github.com/Kotstantinovskiy/frankenDoodle"
+Issues = "https://github.com/Kotstantinovskiy/frankenDoodle/issues"
 
 [project.scripts]
 frankenDoodle = "frankendoodle.skill_cli:main"
